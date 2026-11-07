@@ -386,7 +386,7 @@ def bg_loop():
     loop.close()
 
 
-def test_admin_purge_clears_the_chat_from_the_archive(tmp_path, bg_loop):
+def test_admin_purge_keeps_the_archive(tmp_path, bg_loop):
     from src.admin.blueprint import create_admin_blueprint
     from src.settings_store import SettingsStore
 
@@ -422,9 +422,9 @@ def test_admin_purge_clears_the_chat_from_the_archive(tmp_path, bg_loop):
     assert resp.status_code == 302
 
     conn = sqlite3.connect(db)
-    keys = [r[0] for r in conn.execute("SELECT context_key FROM archive_messages")]
+    keys = sorted(r[0] for r in conn.execute("SELECT context_key FROM archive_messages"))
     conn.close()
-    assert keys == ["group:B"]
+    assert keys == ["group:A", "group:B"]   # training data survives a purge
 
 
 async def _exchange(history, group_log, *, bot_id, question, answer, ts):

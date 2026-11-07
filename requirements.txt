@@ -14,6 +14,7 @@ lxml>=5.0
 # Charts (professional financial charting)
 matplotlib>=3.8
 mplfinance>=0.12.9b7
+six>=1.16  # mplfinance imports six.moves but does not declare it
 pandas>=2.0
 numpy>=1.24
 
