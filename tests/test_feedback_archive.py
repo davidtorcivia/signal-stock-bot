@@ -1,9 +1,11 @@
-"""Feedback archive: append-only capture of messages, reactions and quotes.
+"""Feedback archive: append-only capture of Artaud's exchanges, plus the
+reactions and quotes on his messages.
 
 Runs the real SignalHandlerPool, CommandDispatcher and BotRegistry against
 a fake signal-cli REST API (as test_e2e_signal does) whose /v2/send hands
 back a fresh timestamp per message, so reactions and quotes can name the
-bot message they target exactly as Signal does.
+bot message they target exactly as Signal does. Artaud is the group's
+default bot here and Sigil answers DMs; only Artaud is archived.
 """
 
 import asyncio
@@ -19,13 +21,21 @@ import pytest
 from aiohttp import web
 from flask import Flask
 
-from src.bots.registry import BotRegistry
 from src.bots.models import Bot
+from src.bots.registry import BotRegistry
 from src.commands.base import BaseCommand, CommandResult
 from src.commands.dispatcher import CommandDispatcher
 from src.contexts import ContextPolicy, ContextRegistry
 from src.database import hash_phone
-from src.feedback_archive import FeedbackArchive, backfill_from_db, ensure_schema
+from src.feedback_archive import (
+    FOLLOWUP_MAX,
+    FOLLOWUP_WINDOW_SECONDS,
+    FeedbackArchive,
+    archive_slugs,
+    backfill,
+    ensure_schema,
+    resolve_bot_ids,
+)
 from src.group_log import GroupMessageLog
 from src.llm.history import ConversationHistory
 from src.signal.pool import SignalHandlerPool
@@ -33,6 +43,7 @@ from src.signal.pool import SignalHandlerPool
 SIGIL, ARTAUD = "+15550000001", "+15550000002"
 USER, OTHER_USER = "+15559990000", "+15559991111"
 GROUP = "Z3JvdXA="
+ARTAUD_ID = 2  # what the bots table assigns in the backfill fixtures
 
 
 def ident(phone: str) -> str:
@@ -78,17 +89,21 @@ async def bot(tmp_path, signal_api):
     db = str(tmp_path / "bot.db")
     registry = BotRegistry(db)
     registry.warm_sync()
-    sigil = registry.get_by_slug_sync("sigil")
-    await registry.upsert(replace(
-        sigil, signal_phone=SIGIL, default_for_dm=True, default_for_group=True,
-    ))
+    # Artaud takes the group default first: the registry refuses a save
+    # that would leave groups without one.
     await registry.upsert(Bot(
         id=None, slug="artaud", display_name="Artaud", aliases=["artaud"],
-        signal_phone=ARTAUD,
+        signal_phone=ARTAUD, default_for_group=True,
+    ))
+    sigil = registry.get_by_slug_sync("sigil")
+    await registry.upsert(replace(
+        sigil, signal_phone=SIGIL, default_for_dm=True, default_for_group=False,
     ))
     dispatcher = CommandDispatcher(bot_registry=registry)
     dispatcher.register(WhoCommand())
-    dispatcher.archive = FeedbackArchive(db)
+    dispatcher.archive = FeedbackArchive(
+        db, bot_ids=resolve_bot_ids(registry, None),
+    )
     pool = SignalHandlerPool(
         default_api_url=signal_api.url, default_phone=SIGIL,
         dispatcher=dispatcher, bot_registry=registry,
@@ -97,7 +112,7 @@ async def bot(tmp_path, signal_api):
     pool.build()
     ts = [1_000]
 
-    async def deliver(data, *, sender=USER, phones=(SIGIL,), copies=1):
+    async def deliver(data, *, sender, phones, copies=1):
         """Deliver one envelope to each handler in `phones`, `copies` times
         (signal-api posts every envelope over the webhook and the websocket)."""
         ts[0] += 1
@@ -114,22 +129,31 @@ async def bot(tmp_path, signal_api):
         return ts[0]
 
     async def say(text, *, sender=USER, quote=None):
+        """A group message. Artaud is the group default, so his handler
+        owns every group envelope."""
         data = {"message": text, "groupInfo": {"groupId": GROUP}}
         if quote:
             data["quote"] = quote
-        return await deliver(data, sender=sender)
+        return await deliver(data, sender=sender, phones=(ARTAUD,))
 
-    async def react(target_ts, emoji="😂", *, sender=USER, author=SIGIL,
-                    remove=False, copies=1, phones=(SIGIL, ARTAUD)):
-        return await deliver({
+    async def dm(phone, text, *, sender=USER):
+        return await deliver({"message": text}, sender=sender, phones=(phone,))
+
+    async def react(target_ts, emoji="😂", *, sender=USER, author=ARTAUD,
+                    remove=False, copies=1, group=True):
+        data = {
             "message": None,
-            "groupInfo": {"groupId": GROUP},
             "reaction": {
                 "emoji": emoji, "targetAuthor": author,
                 "targetAuthorNumber": author,
                 "targetSentTimestamp": target_ts, "isRemove": remove,
             },
-        }, sender=sender, phones=phones, copies=copies)
+        }
+        if group:
+            data["groupInfo"] = {"groupId": GROUP}
+        return await deliver(
+            data, sender=sender, phones=(SIGIL, ARTAUD), copies=copies,
+        )
 
     async def rows(table, where="1=1", params=()):
         async with aiosqlite.connect(db) as conn:
@@ -141,29 +165,36 @@ async def bot(tmp_path, signal_api):
 
     yield SimpleNamespace(
         db=db, archive=dispatcher.archive, dispatcher=dispatcher,
-        registry=registry, say=say, react=react, rows=rows,
+        registry=registry, say=say, dm=dm, react=react, rows=rows,
         sends=lambda: [(s["number"], s["message"]) for s in signal_api.sent],
     )
     for phone in (SIGIL, ARTAUD):
         await pool.for_phone(phone).close()
 
 
-async def test_bot_reply_is_archived_with_its_signal_timestamp(bot):
+def test_archived_bots_default_to_artaud():
+    assert archive_slugs(None) == ["artaud"]
+    assert archive_slugs(" Artaud, sigil ") == ["artaud", "sigil"]
+
+
+async def test_artaud_reply_is_archived_with_its_trigger(bot):
     trigger_ts = await bot.say("!who")
-    assert bot.sends() == [(SIGIL, "this is sigil")]
+    assert bot.sends() == [(ARTAUD, "this is artaud")]
 
     human, reply = await bot.rows("archive_messages")
+    # Not addressed (Artaud answered as the group default), so the human
+    # line is stored with the reply rather than on arrival.
     assert human["role"] == "user" and human["text"] == "!who"
     assert human["signal_ts"] == trigger_ts
     assert human["sender_hash"] == hash_phone(ident(USER))
     assert human["sender_tail"] == ident(USER)[-4:]
-    assert human["context_key"] == f"group:{GROUP}"
+    assert human["created_at"] < reply["created_at"]
 
-    sigil = bot.registry.get_by_slug_sync("sigil")
-    assert reply["role"] == "bot" and reply["bot_id"] == sigil.id
-    assert reply["text"] == "this is sigil"
+    artaud = bot.registry.get_by_slug_sync("artaud")
+    assert reply["role"] == "bot" and reply["bot_id"] == artaud.id
+    assert reply["text"] == "this is artaud"
     assert reply["signal_ts"] == 9_001  # what /v2/send answered
-    assert reply["bot_phone"] == SIGIL
+    assert reply["bot_phone"] == ARTAUD
     assert reply["context_key"] == f"group:{GROUP}"
     assert reply["kind"] == "reply"
     assert reply["trigger_ts"] == trigger_ts
@@ -172,7 +203,64 @@ async def test_bot_reply_is_archived_with_its_signal_timestamp(bot):
     assert reply["sender_hash"] == hash_phone(ident(USER))
 
 
-async def test_reaction_links_to_the_bot_message(bot):
+async def test_sigil_reply_and_reactions_on_it_are_not_archived(bot):
+    await bot.dm(SIGIL, "!who")
+    assert bot.sends() == [(SIGIL, "this is sigil")]
+    await bot.react(9_001, author=SIGIL, group=False)
+
+    assert await bot.rows("archive_messages") == []
+    assert await bot.rows("archive_feedback") == []
+
+
+async def test_unrelated_chatter_is_not_archived(bot):
+    # A chat where Artaud never spoke, and a DM to Sigil.
+    await bot.say("anyone watching the game")
+    await bot.say("yeah", sender=OTHER_USER)
+    await bot.dm(SIGIL, "hey")
+    assert await bot.rows("archive_messages") == []
+
+
+async def test_messages_addressed_to_artaud_are_archived(bot):
+    await bot.say("artaud what do you make of this")
+    await bot.dm(ARTAUD, "you there?")
+    texts = [r["text"] for r in await bot.rows("archive_messages", "role = 'user'")]
+    assert texts == ["artaud what do you make of this", "you there?"]
+
+
+async def test_followups_inside_the_window_are_archived(bot):
+    await bot.say("!who")
+    reply = (await bot.rows("archive_messages", "role = 'bot'"))[0]
+    for i in range(FOLLOWUP_MAX + 2):
+        await bot.say(f"follow-up {i}", sender=OTHER_USER)
+
+    texts = [r["text"] for r in await bot.rows(
+        "archive_messages", "role = 'user' AND id > ?", (reply["id"],),
+    )]
+    assert texts == [f"follow-up {i}" for i in range(FOLLOWUP_MAX)]
+    fb = await bot.archive.feedback_for(reply["id"])
+    assert [m["text"] for m in fb["followups"]] == texts
+
+
+async def test_followups_stop_when_the_window_closes(tmp_path):
+    archive = FeedbackArchive(str(tmp_path / "bot.db"), bot_ids={ARTAUD_ID})
+    ctx = f"group:{GROUP}"
+    t0 = time.time() - 3600
+    await archive.record_bot_message(
+        context_key=ctx, group_id=GROUP, bot_id=ARTAUD_ID, text="hm",
+        signal_ts=5, created_at=t0,
+    )
+    kept = await archive.record_human_message(
+        context_key=ctx, group_id=GROUP, sender=USER, text="inside",
+        signal_ts=6, created_at=t0 + 60,
+    )
+    late = await archive.record_human_message(
+        context_key=ctx, group_id=GROUP, sender=USER, text="too late",
+        signal_ts=7, created_at=t0 + FOLLOWUP_WINDOW_SECONDS + 1,
+    )
+    assert kept is not None and late is None
+
+
+async def test_reaction_links_to_the_artaud_message(bot):
     await bot.say("!who")
     reply = (await bot.rows("archive_messages", "role = 'bot'"))[0]
 
@@ -196,21 +284,20 @@ async def test_reactions_from_bots_and_on_human_messages_are_skipped(bot):
     human_ts = await bot.say("!who")
     reply = (await bot.rows("archive_messages", "role = 'bot'"))[0]
 
-    await bot.react(reply["signal_ts"], "👍", sender=ARTAUD)
+    await bot.react(reply["signal_ts"], "👍", sender=SIGIL)
     await bot.react(human_ts, "👍", sender=OTHER_USER, author=USER)
 
     assert await bot.rows("archive_feedback") == []
 
 
-async def test_quote_reply_links_to_the_bot_message(bot):
+async def test_quote_reply_links_to_the_artaud_message(bot):
     await bot.say("!who")
     reply = (await bot.rows("archive_messages", "role = 'bot'"))[0]
 
     await bot.say("ha, fair", quote={
-        "id": reply["signal_ts"], "author": SIGIL, "authorNumber": SIGIL,
-        "text": "this is sigil",
+        "id": reply["signal_ts"], "author": ARTAUD, "authorNumber": ARTAUD,
+        "text": "this is artaud",
     })
-    await bot.say("anyway", sender=OTHER_USER)
 
     quote, = await bot.rows("archive_feedback")
     quoting = (await bot.rows("archive_messages", "text = 'ha, fair'"))[0]
@@ -223,8 +310,6 @@ async def test_quote_reply_links_to_the_bot_message(bot):
 
     fb = await bot.archive.feedback_for(reply["id"])
     assert [q["id"] for q in fb["quotes"]] == [quote["id"]]
-    # Engagement window: the human messages after the reply, in order.
-    assert [m["text"] for m in fb["followups"]] == ["ha, fair", "anyway"]
 
 
 async def test_broken_archive_never_touches_the_reply(bot, tmp_path):
@@ -232,21 +317,18 @@ async def test_broken_archive_never_touches_the_reply(bot, tmp_path):
     bot.dispatcher.archive.db_path = tmp_path
     await bot.say("!who")
     await bot.react(9_001)
-    assert bot.sends() == [(SIGIL, "this is sigil")]
+    assert bot.sends() == [(ARTAUD, "this is artaud")]
 
 
 async def test_rolling_prunes_leave_the_archive_alone(tmp_path):
     db = str(tmp_path / "bot.db")
-    archive = FeedbackArchive(db)
+    archive = FeedbackArchive(db, bot_ids={ARTAUD_ID})
     old = time.time() - 30 * 86400  # far past the 7-day retention
     ctx = f"group:{GROUP}"
-    await archive.record_human_message(
-        context_key=ctx, group_id=GROUP, sender=USER, text="old question",
-        signal_ts=1, created_at=old,
-    )
     await archive.record_bot_message(
-        context_key=ctx, group_id=GROUP, bot_id=2, text="old answer",
-        signal_ts=2, created_at=old,
+        context_key=ctx, group_id=GROUP, bot_id=ARTAUD_ID, text="old answer",
+        signal_ts=2, trigger_sender=USER, trigger_ts=1,
+        trigger_text="old question", created_at=old,
     )
 
     history = ConversationHistory(db, turns_per_user=1)
@@ -257,10 +339,10 @@ async def test_rolling_prunes_leave_the_archive_alone(tmp_path):
         await conn.commit()
     # Every append runs the row-cap and age purges; then the two clears.
     for i in range(5):
-        await history.append(ctx, "user", f"q{i}", bot_id=2)
-        await history.append(ctx, "assistant", f"a{i}", bot_id=2)
+        await history.append(ctx, "user", f"q{i}", bot_id=ARTAUD_ID)
+        await history.append(ctx, "assistant", f"a{i}", bot_id=ARTAUD_ID)
     await group_log.append(GROUP, USER, "fresh")
-    await group_log.append_bot(GROUP, "fresh reply", bot_id=2)
+    await group_log.append_bot(GROUP, "fresh reply", bot_id=ARTAUD_ID)
     await group_log.clear_bot_rows(GROUP)
     await history.clear(ctx)
 
@@ -274,10 +356,11 @@ async def test_rolling_prunes_leave_the_archive_alone(tmp_path):
 
 
 async def test_clear_context_only_removes_that_chat(tmp_path):
-    archive = FeedbackArchive(str(tmp_path / "bot.db"))
+    archive = FeedbackArchive(str(tmp_path / "bot.db"), bot_ids={ARTAUD_ID})
     for ctx in ("group:A", "group:B"):
         await archive.record_bot_message(
-            context_key=ctx, group_id=ctx[6:], bot_id=2, text="hi", signal_ts=7,
+            context_key=ctx, group_id=ctx[6:], bot_id=ARTAUD_ID, text="hi",
+            signal_ts=7,
         )
         await archive.record_reaction(
             context_key=ctx, group_id=ctx[6:], reactor=USER, emoji="👍",
@@ -315,10 +398,11 @@ def test_admin_purge_clears_the_chat_from_the_archive(tmp_path, bg_loop):
     context_id = run(registry.upsert(
         ContextPolicy(id=None, kind="group", key="A", label="A"),
     ))
-    archive = FeedbackArchive(db)
+    archive = FeedbackArchive(db, bot_ids={ARTAUD_ID})
     for ctx in ("group:A", "group:B"):
         run(archive.record_bot_message(
-            context_key=ctx, group_id=ctx[6:], bot_id=2, text="hi", signal_ts=7,
+            context_key=ctx, group_id=ctx[6:], bot_id=ARTAUD_ID, text="hi",
+            signal_ts=7,
         ))
 
     app = Flask(__name__)
@@ -343,26 +427,43 @@ def test_admin_purge_clears_the_chat_from_the_archive(tmp_path, bg_loop):
     assert keys == ["group:B"]
 
 
-async def _seed_rolling_tables(db: str) -> None:
+async def _exchange(history, group_log, *, bot_id, question, answer, ts):
     """One exchange as the live bot stores it: the human line in
-    group_messages and as a user turn (same Signal timestamp), the reply as
-    an assistant turn and as a __bot__ group row (same text)."""
+    group_messages and as a user turn (same Signal timestamp), the reply
+    as an assistant turn and as a __bot__ group row (same text)."""
     ctx = f"group:{GROUP}"
-    history = ConversationHistory(db, turns_per_user=10)
-    group_log = GroupMessageLog(db)
-    await group_log.append(GROUP, USER, "what is MU doing", message_ts=4242)
+    await group_log.append(GROUP, USER, question, message_ts=ts)
     user_id = await history.append(
-        ctx, "user", "what is MU doing", user_hash=hash_phone(USER),
-        sender_tail=USER[-4:], bot_id=2, source_message_ts=4242,
+        ctx, "user", question, user_hash=hash_phone(USER),
+        sender_tail=USER[-4:], bot_id=bot_id, source_message_ts=ts,
     )
     await history.append(
-        ctx, "assistant", "Bleeding.", user_hash=hash_phone(USER),
-        sender_tail=USER[-4:], bot_id=2, parent_turn_ref=f"h{user_id}",
+        ctx, "assistant", answer, user_hash=hash_phone(USER),
+        sender_tail=USER[-4:], bot_id=bot_id, parent_turn_ref=f"h{user_id}",
     )
-    await group_log.append_bot(GROUP, "Bleeding.", bot_id=2)
+    await group_log.append_bot(GROUP, answer, bot_id=bot_id)
 
 
-async def test_backfill_is_idempotent_across_snapshots(tmp_path):
+async def _seed_rolling_tables(db: str) -> None:
+    """A Sigil exchange, an Artaud exchange, one follow-up inside his
+    window and one long after it."""
+    history = ConversationHistory(db, turns_per_user=10)
+    group_log = GroupMessageLog(db)
+    await _exchange(history, group_log, bot_id=1, question="sigil, MU?",
+                    answer="Down 3%.", ts=4241)
+    await _exchange(history, group_log, bot_id=ARTAUD_ID,
+                    question="what is MU doing", answer="Bleeding.", ts=4242)
+    await group_log.append(GROUP, OTHER_USER, "lol", message_ts=4243)
+    await group_log.append(GROUP, OTHER_USER, "next day", message_ts=4244)
+    async with aiosqlite.connect(db) as conn:
+        await conn.execute(
+            "UPDATE group_messages SET created_at = created_at + ? "
+            "WHERE text = 'next day'", (FOLLOWUP_WINDOW_SECONDS + 60,),
+        )
+        await conn.commit()
+
+
+async def test_backfill_keeps_only_artaud_exchanges_and_is_idempotent(tmp_path):
     live = str(tmp_path / "watchlist.db")
     await _seed_rolling_tables(live)
     backup = str(tmp_path / "backup.db")
@@ -370,23 +471,24 @@ async def test_backfill_is_idempotent_across_snapshots(tmp_path):
 
     conn = sqlite3.connect(live)
     ensure_schema(conn)
-    first = backfill_from_db(conn, live)
+    first = backfill(conn, [live, backup], {ARTAUD_ID})
     conn.commit()
-    again = [backfill_from_db(conn, src) for src in (backup, live)]
+    again = backfill(conn, [backup, live], {ARTAUD_ID})
     conn.commit()
 
-    assert first["inserted"] == 2
-    assert all(s["inserted"] == 0 for s in again)
+    assert first["inserted"] == 3 and first["replies"] == 1
+    assert again["inserted"] == 0
     rows = conn.execute(
         "SELECT role, bot_id, text, signal_ts, turn_ref, group_ref, "
         "trigger_message_id, trigger_ts, trigger_text, id "
-        "FROM archive_messages ORDER BY id"
+        "FROM archive_messages ORDER BY created_at, id"
     ).fetchall()
     conn.close()
-    human, reply = rows
+    assert [r[2] for r in rows] == ["what is MU doing", "Bleeding.", "lol"]
+    human, reply, _ = rows
     assert human[:4] == ("user", None, "what is MU doing", 4242)
     assert human[4] and human[5]  # both rolling-table copies folded in
-    assert reply[:3] == ("bot", 2, "Bleeding.")
+    assert reply[:3] == ("bot", ARTAUD_ID, "Bleeding.")
     assert reply[4] and reply[5]
     assert reply[6] == human[9]  # linked to the message it answered
     assert reply[7:9] == (4242, "what is MU doing")
@@ -395,23 +497,20 @@ async def test_backfill_is_idempotent_across_snapshots(tmp_path):
 async def test_backfill_folds_into_rows_captured_live(tmp_path):
     db = str(tmp_path / "watchlist.db")
     await _seed_rolling_tables(db)
-    archive = FeedbackArchive(db)
-    ctx = f"group:{GROUP}"
-    await archive.record_human_message(
-        context_key=ctx, group_id=GROUP, sender=USER,
-        text="what is MU doing", signal_ts=4242,
-    )
+    archive = FeedbackArchive(db, bot_ids={ARTAUD_ID})
     await archive.record_bot_message(
-        context_key=ctx, group_id=GROUP, bot_id=2, text="Bleeding.",
-        signal_ts=9_001, trigger_sender=USER, trigger_ts=4242,
+        context_key=f"group:{GROUP}", group_id=GROUP, bot_id=ARTAUD_ID,
+        text="Bleeding.", signal_ts=9_001, trigger_sender=USER,
+        trigger_ts=4242, trigger_text="what is MU doing",
     )
 
     conn = sqlite3.connect(db)
-    stats = backfill_from_db(conn, db)
+    stats = backfill(conn, [db], {ARTAUD_ID})
     conn.commit()
     count, with_refs = conn.execute(
-        "SELECT COUNT(*), SUM(turn_ref IS NOT NULL) FROM archive_messages"
+        "SELECT COUNT(*), SUM(turn_ref IS NOT NULL) FROM archive_messages "
+        "WHERE text != 'lol'"
     ).fetchone()
     conn.close()
-    assert stats["inserted"] == 0
+    assert stats["inserted"] == 1  # just the follow-up
     assert (count, with_refs) == (2, 2)

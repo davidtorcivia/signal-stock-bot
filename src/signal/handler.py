@@ -730,8 +730,10 @@ class SignalHandler:
 
     def _archive_inbound(
         self, *, sender, group_id, text, message_ts, quote, quote_timestamp,
+        addressed_bot_id,
     ) -> None:
-        """Hand a dispatched human message to the feedback archive."""
+        """Hand a dispatched human message to the feedback archive, which
+        keeps it only if it's part of an archived bot's exchange."""
         archive = getattr(self.dispatcher, "archive", None)
         if archive is None:
             return
@@ -742,6 +744,7 @@ class SignalHandler:
                 sender=sender,
                 text=text,
                 signal_ts=message_ts,
+                addressed_bot_id=addressed_bot_id,
                 quote_ts=quote_timestamp,
                 quote_bot_id=self._bot_id_for_author(
                     quote.get("authorNumber"),
@@ -1616,10 +1619,16 @@ class SignalHandler:
 
         # Only the handler that claimed the envelope gets here, so the
         # archive sees each human message once.
+        # Addressed means named (mention, alias, quote) in a group; a DM
+        # is addressed to the bot whose number received it.
         self._archive_inbound(
             sender=sender, group_id=group_id, text=message_text,
             message_ts=message_ts, quote=quote,
             quote_timestamp=quote_timestamp,
+            addressed_bot_id=getattr(
+                addressed_bot if group_id else (addressed_bot or effective_bot),
+                "id", None,
+            ),
         )
 
         # Dispatch to command handler. Policy already resolved for

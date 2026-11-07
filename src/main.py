@@ -828,11 +828,20 @@ def build_app(config: Config):
         bot_registry=bot_registry,
     )
 
-    # Append-only archive of messages and the humans' reactions/quotes,
-    # for preference training. Unlike conversation_turns/group_messages
-    # nothing prunes it; only the admin purge clears a chat from it.
-    from .feedback_archive import FeedbackArchive
-    dispatcher.archive = FeedbackArchive(config.watchlist_db_path)
+    # Append-only archive of one bot's exchanges and the humans'
+    # reactions/quotes on its messages, for preference training (Artaud
+    # by default; `feedback_archive_bots` takes comma-separated slugs).
+    # Unlike conversation_turns/group_messages nothing prunes it; only
+    # the admin purge clears a chat from it. Resolved once at startup.
+    from .feedback_archive import FeedbackArchive, resolve_bot_ids
+    archive_bot_ids = resolve_bot_ids(
+        bot_registry, settings_store.get("feedback_archive_bots"),
+    )
+    if not archive_bot_ids:
+        logger.warning("Feedback archive: no matching bots, capturing nothing")
+    dispatcher.archive = FeedbackArchive(
+        config.watchlist_db_path, bot_ids=archive_bot_ids,
+    )
 
     from .commands.tools import BotCommandTools
     bot_tools = BotCommandTools(dispatcher)

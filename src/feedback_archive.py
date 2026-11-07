@@ -1,16 +1,25 @@
 """
-Append-only archive of chat traffic and the humans' implicit feedback on
-the bots' messages, kept for preference training.
+Append-only archive of one bot's conversations (Artaud by default) and
+the humans' implicit feedback on his messages, kept for preference
+training.
 
 conversation_turns and group_messages are rolling windows (row caps plus
 `llm_retention_days`), so anything older than a couple of days is gone.
 Nothing here is pruned:
 
-  archive_messages  every human message a handler dispatches and every
-                    reply a bot sends back, each with the Signal
-                    timestamp it carries
+  archive_messages  every reply an archived bot sends, the human message
+                    it answered, messages addressed to that bot, and the
+                    first FOLLOWUP_MAX human messages within
+                    FOLLOWUP_WINDOW_SECONDS after each of its replies;
+                    each with the Signal timestamp it carries
   archive_feedback  emoji reactions (adds and removals, one row per
-                    event) and quote replies that target a bot message
+                    event) and quote replies that target an archived
+                    bot's message
+
+Which bots count is `bot_ids`, resolved at startup from the
+`feedback_archive_bots` setting (comma-separated slugs, default
+"artaud"). Other bots' replies, reactions on their messages, and human
+chatter outside an archived bot's exchanges are not stored at all.
 
 Signal names a reaction's or a quote's target by (author, timestamp), so
 a bot row's `signal_ts` is the join key; `target_message_id` is filled in
@@ -40,6 +49,13 @@ import aiosqlite
 from .database import apply_db_pragmas, db_session, hash_phone
 
 logger = logging.getLogger(__name__)
+
+DEFAULT_ARCHIVE_BOTS = "artaud"
+
+# Engagement window after an archived bot's reply: human messages in the
+# same chat are kept while they fall inside it, up to FOLLOWUP_MAX of them.
+FOLLOWUP_WINDOW_SECONDS = 15 * 60
+FOLLOWUP_MAX = 5
 
 # Column notes for archive_messages:
 #   role            'user' (a human) or 'bot'
@@ -189,6 +205,22 @@ def _group_id_from_key(context_key: str) -> Optional[str]:
     return None
 
 
+def archive_slugs(setting: Optional[str]) -> list[str]:
+    """Parse the `feedback_archive_bots` setting into bot slugs."""
+    raw = setting if setting is not None else DEFAULT_ARCHIVE_BOTS
+    return [s.strip().lower() for s in str(raw).split(",") if s.strip()]
+
+
+def resolve_bot_ids(bot_registry, setting: Optional[str]) -> set[int]:
+    """Bot ids for the configured slugs; unknown slugs are skipped."""
+    ids = set()
+    for slug in archive_slugs(setting):
+        bot = bot_registry.get_by_slug_sync(slug)
+        if bot is not None and bot.id is not None:
+            ids.add(int(bot.id))
+    return ids
+
+
 def _to_int(value: Any) -> Optional[int]:
     try:
         return int(value) if value not in (None, "") else None
@@ -203,8 +235,10 @@ class FeedbackArchive:
     tables, and no other store's prune touches them.
     """
 
-    def __init__(self, db_path: str = "data/watchlist.db"):
+    def __init__(self, db_path: str = "data/watchlist.db", *, bot_ids=()):
         self.db_path = Path(db_path)
+        # Only these bots' replies (and the feedback on them) are kept.
+        self.bot_ids = frozenset(int(b) for b in bot_ids)
         self._initialized = False
         self._init_lock: Optional[asyncio.Lock] = None
         self._write_lock: Optional[asyncio.Lock] = None
@@ -333,6 +367,25 @@ class FeedbackArchive:
         cursor = await db.execute(_FIND_BOT_MESSAGE, (context_key, signal_ts))
         return await cursor.fetchone()
 
+    async def _is_followup(self, db, context_key: str, now: float) -> bool:
+        """True when `now` falls in the engagement window of the latest
+        archived bot reply in this chat and that window isn't full yet."""
+        cursor = await db.execute(
+            "SELECT created_at FROM archive_messages "
+            "WHERE context_key = ? AND role = 'bot' AND created_at >= ? "
+            "AND created_at <= ? ORDER BY created_at DESC LIMIT 1",
+            (context_key, now - FOLLOWUP_WINDOW_SECONDS, now),
+        )
+        reply = await cursor.fetchone()
+        if reply is None:
+            return False
+        cursor = await db.execute(
+            "SELECT COUNT(*) FROM archive_messages "
+            "WHERE context_key = ? AND role = 'user' AND created_at > ?",
+            (context_key, reply[0]),
+        )
+        return (await cursor.fetchone())[0] < FOLLOWUP_MAX
+
     async def record_human_message(
         self,
         *,
@@ -341,12 +394,18 @@ class FeedbackArchive:
         sender: str,
         text: str,
         signal_ts: Optional[int] = None,
+        addressed_bot_id: Optional[int] = None,
         quote_ts: Optional[int] = None,
         quote_bot_id: Optional[int] = None,
         created_at: Optional[float] = None,
     ) -> Optional[int]:
-        """Archive one inbound human message. A quote reply to a bot
-        message also lands in archive_feedback as kind='quote'."""
+        """Archive one inbound human message, if it belongs to an archived
+        bot's exchange: addressed to that bot (`addressed_bot_id`: the
+        mentioned/quoted bot in a group, the receiving bot in a DM), a quote
+        of its message, or a follow-up inside the window after its reply.
+        A message it answers without being addressed (an implicit reply)
+        is stored when the reply is (see `record_bot_message`). A quote of
+        an archived bot's message also lands in archive_feedback."""
         if not context_key or not sender or not text:
             return None
         now = created_at if created_at is not None else time.time()
@@ -354,38 +413,45 @@ class FeedbackArchive:
         quote_ts = _to_int(quote_ts)
         sender_hash = hash_phone(sender)
         sender_tail = sender[-4:]
-        row = {
-            "dedupe_key": message_dedupe_key(
-                context_key, sender_hash, signal_ts=signal_ts, created_at=now,
-            ),
-            "context_key": context_key,
-            "group_id": group_id,
-            "role": "user",
-            "sender_hash": sender_hash,
-            "sender_tail": sender_tail,
-            "text": text,
-            "created_at": now,
-            "signal_ts": signal_ts,
-            "kind": "message",
-            "quote_ts": quote_ts,
-            "quote_bot_id": quote_bot_id,
-            "source": "live",
-        }
         async with db_session(self) as db:
-            message_id = await self._insert_message(db, row)
+            target = None
             if quote_ts:
                 target = await self._find_bot_message(db, context_key, quote_ts)
-                target_bot_id = target[1] if target else quote_bot_id
-                # A quote of a human's message isn't feedback on a bot.
-                if target is not None or quote_bot_id is not None:
-                    await db.execute(_INSERT_FEEDBACK, (
-                        f"q:{context_key}:{sender_hash}:"
-                        f"{signal_ts if signal_ts else repr(now)}",
-                        context_key, group_id, "quote", quote_ts,
-                        target_bot_id, target[0] if target else None,
-                        sender_hash, sender_tail, None, 0, signal_ts,
-                        message_id, text, now,
-                    ))
+            quotes_archived_bot = target is not None or quote_bot_id in self.bot_ids
+            if not (
+                addressed_bot_id in self.bot_ids
+                or quotes_archived_bot
+                or await self._is_followup(db, context_key, now)
+            ):
+                return None
+            message_id = await self._insert_message(db, {
+                "dedupe_key": message_dedupe_key(
+                    context_key, sender_hash, signal_ts=signal_ts,
+                    created_at=now,
+                ),
+                "context_key": context_key,
+                "group_id": group_id,
+                "role": "user",
+                "sender_hash": sender_hash,
+                "sender_tail": sender_tail,
+                "text": text,
+                "created_at": now,
+                "signal_ts": signal_ts,
+                "kind": "message",
+                "quote_ts": quote_ts,
+                "quote_bot_id": quote_bot_id,
+                "source": "live",
+            })
+            if quotes_archived_bot:
+                await db.execute(_INSERT_FEEDBACK, (
+                    f"q:{context_key}:{sender_hash}:"
+                    f"{signal_ts if signal_ts else repr(now)}",
+                    context_key, group_id, "quote", quote_ts,
+                    target[1] if target else quote_bot_id,
+                    target[0] if target else None,
+                    sender_hash, sender_tail, None, 0, signal_ts,
+                    message_id, text, now,
+                ))
             await db.commit()
         return message_id
 
@@ -407,43 +473,63 @@ class FeedbackArchive:
         parent_turn_ref: Optional[str] = None,
         created_at: Optional[float] = None,
     ) -> Optional[int]:
-        """Archive one message a bot sent, with the human message it answered."""
-        if not context_key or not text:
+        """Archive one message an archived bot sent, together with the
+        human message it answered. Other bots' messages are ignored."""
+        if not context_key or not text or bot_id not in self.bot_ids:
             return None
         now = created_at if created_at is not None else time.time()
         signal_ts = _to_int(signal_ts)
         trigger_ts = _to_int(trigger_ts)
-        row = {
-            "dedupe_key": message_dedupe_key(
-                context_key, _bot_author(bot_id),
-                signal_ts=signal_ts, created_at=now,
-            ),
-            "context_key": context_key,
-            "group_id": group_id,
-            "role": "bot",
-            "bot_id": bot_id,
-            "bot_phone": bot_phone,
-            "sender_hash": hash_phone(trigger_sender) if trigger_sender else None,
-            "sender_tail": trigger_sender[-4:] if trigger_sender else None,
-            "text": text,
-            "created_at": now,
-            "signal_ts": signal_ts,
-            "kind": kind,
-            "styled": None if styled is None else int(bool(styled)),
-            "trigger_ts": trigger_ts,
-            "trigger_text": trigger_text,
-            "turn_ref": turn_ref,
-            "parent_turn_ref": parent_turn_ref,
-            "source": "live",
-        }
+        trigger_hash = hash_phone(trigger_sender) if trigger_sender else None
+        trigger_id = None
         async with db_session(self) as db:
-            if trigger_ts:
-                cursor = await db.execute(
-                    _FIND_USER_MESSAGE, (context_key, trigger_ts),
-                )
-                found = await cursor.fetchone()
-                row["trigger_message_id"] = found[0] if found else None
-            message_id = await self._insert_message(db, row)
+            if trigger_sender and trigger_text:
+                # Usually already archived (addressed); an implicit reply's
+                # trigger wasn't, so store it now, stamped just before the
+                # reply so it never reads as one of the reply's follow-ups.
+                trigger_at = now - 0.001
+                if trigger_ts:
+                    trigger_at = min(trigger_ts / 1000.0, trigger_at)
+                trigger_id = await self._insert_message(db, {
+                    "dedupe_key": message_dedupe_key(
+                        context_key, trigger_hash, signal_ts=trigger_ts,
+                        created_at=trigger_at,
+                    ),
+                    "context_key": context_key,
+                    "group_id": group_id,
+                    "role": "user",
+                    "sender_hash": trigger_hash,
+                    "sender_tail": trigger_sender[-4:],
+                    "text": trigger_text,
+                    "created_at": trigger_at,
+                    "signal_ts": trigger_ts,
+                    "kind": "message",
+                    "source": "live",
+                })
+            message_id = await self._insert_message(db, {
+                "dedupe_key": message_dedupe_key(
+                    context_key, _bot_author(bot_id),
+                    signal_ts=signal_ts, created_at=now,
+                ),
+                "context_key": context_key,
+                "group_id": group_id,
+                "role": "bot",
+                "bot_id": bot_id,
+                "bot_phone": bot_phone,
+                "sender_hash": trigger_hash,
+                "sender_tail": trigger_sender[-4:] if trigger_sender else None,
+                "text": text,
+                "created_at": now,
+                "signal_ts": signal_ts,
+                "kind": kind,
+                "styled": None if styled is None else int(bool(styled)),
+                "trigger_ts": trigger_ts,
+                "trigger_text": trigger_text,
+                "trigger_message_id": trigger_id,
+                "turn_ref": turn_ref,
+                "parent_turn_ref": parent_turn_ref,
+                "source": "live",
+            })
             await db.commit()
         return message_id
 
@@ -460,12 +546,14 @@ class FeedbackArchive:
         event_ts: Optional[int] = None,
         created_at: Optional[float] = None,
     ) -> Optional[int]:
-        """Archive one human emoji reaction (or its removal) on a bot message.
+        """Archive one human emoji reaction (or its removal) on an archived
+        bot's message.
 
-        Kept when the target is an archived bot message or its author is
-        known to be one of the bots; reactions on human messages are
-        dropped. `target_message_id` stays NULL when the bot message
-        predates the archive; (context_key, target_ts) still identifies it.
+        Kept when the target is an archived message or its author is one
+        of the archived bots; anything else (another bot's message, a
+        human's) is dropped. `target_message_id` stays NULL when the
+        message predates the archive; (context_key, target_ts) still
+        identifies it.
         """
         target_ts = _to_int(target_ts)
         if not context_key or not reactor or not emoji or not target_ts:
@@ -475,7 +563,7 @@ class FeedbackArchive:
         actor_hash = hash_phone(reactor)
         async with db_session(self) as db:
             target = await self._find_bot_message(db, context_key, target_ts)
-            if target is None and target_bot_id is None:
+            if target is None and target_bot_id not in self.bot_ids:
                 return None
             cursor = await db.execute(_INSERT_FEEDBACK, (
                 f"rx:{context_key}:{actor_hash}:{target_ts}:{emoji}:"
@@ -508,12 +596,13 @@ class FeedbackArchive:
     # ── reads ─────────────────────────────────────────────────────────
 
     async def feedback_for(
-        self, message_id: int, *, followups: int = 5,
+        self, message_id: int, *, followups: int = FOLLOWUP_MAX,
     ) -> Optional[dict]:
         """One bot message with everything the humans did about it:
         reactions and quotes (linked by id, or by Signal timestamp for
-        rows captured before the target was archived) and the next
-        `followups` human messages in the same chat."""
+        rows captured before the target was archived) and up to
+        `followups` human messages in the same chat within the follow-up
+        window after it."""
         async with db_session(self) as db:
             db.row_factory = aiosqlite.Row
             cursor = await db.execute(
@@ -541,9 +630,11 @@ class FeedbackArchive:
                 "SELECT * FROM archive_messages "
                 "WHERE context_key = ? AND role = 'user' "
                 "AND (created_at > ? OR (created_at = ? AND id > ?)) "
+                "AND created_at <= ? "
                 "ORDER BY created_at, id LIMIT ?",
                 (msg["context_key"], msg["created_at"], msg["created_at"],
-                 message_id, followups),
+                 message_id, msg["created_at"] + FOLLOWUP_WINDOW_SECONDS,
+                 followups),
             )
             after = [dict(r) for r in await cursor.fetchall()]
         return {
@@ -620,17 +711,73 @@ def _columns(conn, table: str) -> set[str]:
     return {r[1] for r in conn.execute(f"PRAGMA table_info({table})")}
 
 
-def backfill_from_db(
-    conn: sqlite3.Connection, source_path: str, *, label: Optional[str] = None,
+def backfill(
+    conn: sqlite3.Connection, source_paths, bot_ids,
 ) -> dict:
-    """Import one watchlist.db snapshot's conversation_turns and
-    group_messages into the archive tables on `conn`. Idempotent: rows
-    already archived (from this or any other snapshot, or captured live)
-    are skipped or have their missing fields filled in. The source is
-    opened read-only. The caller commits."""
-    label = label or Path(source_path).name
-    source = f"backfill:{label}"
-    stats = {"inserted": 0, "duplicate": 0, "merged": 0}
+    """Import the archived bots' exchanges from watchlist.db snapshots
+    into the archive tables on `conn`, with the same filter as live
+    capture: their replies, the human messages those answered, and the
+    follow-ups inside the window after each reply. (Messages that were
+    addressed to the bot but never answered can't be told apart in the
+    rolling tables, so they aren't backfilled.)
+
+    Every snapshot is first staged unfiltered in memory, which folds the
+    copies of one message (two rolling tables, overlapping snapshots)
+    together, so the window counts messages rather than copies. Then the
+    selected rows go into `conn`. Idempotent: rows already archived (by
+    an earlier run or captured live) are skipped or have their missing
+    fields filled in. Sources are opened read-only. The caller commits."""
+    bot_ids = sorted({int(b) for b in bot_ids})
+    stage = sqlite3.connect(":memory:")
+    stage.row_factory = sqlite3.Row
+    ensure_schema(stage)
+    for path in source_paths:
+        _stage_snapshot(stage, str(path))
+    link_triggers(stage)
+
+    marks = ",".join("?" for _ in bot_ids) or "NULL"
+    replies = stage.execute(
+        f"SELECT id, context_key, created_at, trigger_message_id "
+        f"FROM archive_messages WHERE role = 'bot' AND bot_id IN ({marks})",
+        bot_ids,
+    ).fetchall()
+    keep = set()
+    for reply in replies:
+        keep.add(reply["id"])
+        if reply["trigger_message_id"]:
+            keep.add(reply["trigger_message_id"])
+        keep.update(r[0] for r in stage.execute(
+            "SELECT id FROM archive_messages "
+            "WHERE context_key = ? AND role = 'user' "
+            "AND created_at > ? AND created_at <= ? "
+            "ORDER BY created_at, id LIMIT ?",
+            (reply["context_key"], reply["created_at"],
+             reply["created_at"] + FOLLOWUP_WINDOW_SECONDS, FOLLOWUP_MAX),
+        ))
+    staged = stage.execute("SELECT COUNT(*) FROM archive_messages").fetchone()[0]
+    stats = {
+        "staged": staged, "selected": len(keep), "replies": len(replies),
+        "inserted": 0, "duplicate": 0, "merged": 0,
+    }
+    selected = [
+        dict(r) for r in stage.execute(
+            "SELECT * FROM archive_messages ORDER BY created_at, id",
+        ) if r["id"] in keep
+    ]
+    stage.close()
+    for row in selected:
+        # Stage ids mean nothing in `conn`; link_triggers relinks below.
+        row.pop("id")
+        row["trigger_message_id"] = None
+        stats[_import_row(conn, row)] += 1
+    link_triggers(conn)
+    return stats
+
+
+def _stage_snapshot(stage: sqlite3.Connection, source_path: str) -> None:
+    """Copy one snapshot's conversation_turns and group_messages into the
+    staging archive, folding duplicates."""
+    source = f"backfill:{Path(source_path).name}"
     src = sqlite3.connect(f"file:{source_path}?mode=ro", uri=True)
     src.row_factory = sqlite3.Row
     try:
@@ -730,9 +877,7 @@ def backfill_from_db(
         src.close()
 
     for row in rows:
-        stats[_import_row(conn, row)] += 1
-    link_triggers(conn)
-    return stats
+        _import_row(stage, row)
 
 
 def link_triggers(conn: sqlite3.Connection) -> None:
