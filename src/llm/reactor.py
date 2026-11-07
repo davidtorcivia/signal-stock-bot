@@ -1341,6 +1341,7 @@ class EmojiReactor:
                             bot_override=responder_bot,
                             inbound_images=inbound_images,
                             inbound_audio=inbound_audio,
+                            target_timestamp=target_timestamp,
                         )
                     except Exception as e:
                         logger.exception(

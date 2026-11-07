@@ -150,6 +150,8 @@ class CommandDispatcher:
         self.signal_handler: Any = None
         self.signal_pool: Any = None
         self.media_requests: Any = None  # late-bound by main.py when configured
+        # FeedbackArchive, late-bound by main.py. None = no capture.
+        self.archive: Any = None
         self.commands: dict[str, BaseCommand] = {}
         self._rate_limiter = UserRateLimiter(limit=rate_limit)
         self._corn_cooldown: dict[str, float] = {}  # sender -> last triggered timestamp
@@ -871,6 +873,7 @@ class CommandDispatcher:
         bot_override=None,
         inbound_images: Optional[list[dict]] = None,
         inbound_audio: Optional[list[dict]] = None,
+        target_timestamp: Optional[int] = None,
     ) -> None:
         """Run !ask spontaneously on behalf of the reactor's should_respond tool.
 
@@ -884,6 +887,10 @@ class CommandDispatcher:
         enabled override wins over the per-context default; otherwise we
         fall back to `_resolve_bot` so legacy single-bot behavior is
         preserved.
+
+        `target_timestamp` is the Signal timestamp of the message being
+        answered. Only the feedback archive reads it; the reply itself
+        doesn't depend on it.
 
         Errors are logged and swallowed; the reactor must never affect the
         rest of the bot.
@@ -993,13 +1000,25 @@ class CommandDispatcher:
             logger.warning("Implicit ask: no signal handler available")
             return
         try:
-            await sender_handler.send_message(
+            sent_ts = await sender_handler.send_message(
                 recipient=sender,
                 message=result.text,
                 group_id=None if result.dm_only else group_id,
                 attachments=result.attachments,
                 styled=result.styled,
             )
+            if self.archive is not None:
+                self.archive.capture_reply(
+                    result=result, bot=ctx.bot, sender=sender,
+                    group_id=None if result.dm_only else group_id,
+                    sent_ts=sent_ts,
+                    bot_phone=getattr(
+                        getattr(sender_handler, "config", None),
+                        "phone_number", None,
+                    ),
+                    kind="implicit", trigger_ts=target_timestamp,
+                    trigger_text=message,
+                )
             logger.info(
                 f"Implicit ask: replied to ...{sender_tail} ({len(text)} chars)"
             )

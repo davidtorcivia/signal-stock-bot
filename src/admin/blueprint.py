@@ -1991,6 +1991,8 @@ def _register_context_routes(
           - conversation_turns + conversation_summaries for this context
           - bot-authored group_messages rows (sender = __bot__)
           - in-process reactor recent-decisions deque
+          - the chat's feedback archive rows (archive_messages and
+            archive_feedback, human and bot alike)
         Preserves: inbound user group_messages, context_memories,
         per-context settings, transcripts.
         Sets: contexts.purge_floor_at = now (read-side filter that holds
@@ -2045,11 +2047,22 @@ def _register_context_routes(
             except Exception as e:
                 logger.error(f"Purge: reactor.clear_recent failed: {e}")
 
+        archive_removed = 0
+        archive = getattr(dispatcher, "archive", None)
+        if archive is not None:
+            try:
+                archive_removed = _run_on_loop(
+                    loop, archive.clear_context(policy.storage_key())
+                )
+            except Exception as e:
+                logger.error(f"Purge: archive.clear_context failed: {e}")
+
         logger.info(
             f"Purged ctx #{context_id} ({policy.kind}/{policy.key[:16]}): "
             f"floor={now:.0f}, turns/summary={turns_removed}, "
             f"bot_group_rows={bot_rows_removed}, "
-            f"reactor_recent={reactor_entries_cleared}"
+            f"reactor_recent={reactor_entries_cleared}, "
+            f"archive={archive_removed}"
         )
         return redirect(url_for("admin.context_edit", context_id=context_id))
 

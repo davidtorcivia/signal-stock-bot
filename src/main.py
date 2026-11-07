@@ -828,6 +828,12 @@ def build_app(config: Config):
         bot_registry=bot_registry,
     )
 
+    # Append-only archive of messages and the humans' reactions/quotes,
+    # for preference training. Unlike conversation_turns/group_messages
+    # nothing prunes it; only the admin purge clears a chat from it.
+    from .feedback_archive import FeedbackArchive
+    dispatcher.archive = FeedbackArchive(config.watchlist_db_path)
+
     from .commands.tools import BotCommandTools
     bot_tools = BotCommandTools(dispatcher)
     ask_command.bot_tools = bot_tools

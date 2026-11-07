@@ -3912,6 +3912,8 @@ class AskCommand(BaseCommand):
         if not answer:
             return CommandResult.error("LLM returned no answer.")
 
+        assistant_turn_ref = None
+        answered_turn_ref = None
         try:
             # Store the raw question (no prefix) + sender_tail separately; the
             # load path re-adds the prefix when replaying in a group context.
@@ -3966,13 +3968,16 @@ class AskCommand(BaseCommand):
                     # path uses it to render `[to Name, time ago]` in group
                     # playback so the model can pair its prior answers with
                     # the right asker.
-                    await self.history.append(
+                    assistant_id = await self.history.append(
                         context_key, "assistant", answer,
                         user_hash=user_hash, sender_tail=sender_tail,
                         turns_per_user=live_turns,
                         bot_id=bot_id_for_turn,
                         parent_turn_ref=current_user_turn_ref,
                     )
+                    if assistant_id is not None:
+                        assistant_turn_ref = f"h{assistant_id}"
+                    answered_turn_ref = current_user_turn_ref
         except Exception as e:
             logger.error(f"Failed to persist ask history: {e}")
 
@@ -4029,4 +4034,6 @@ class AskCommand(BaseCommand):
             success=True,
             attachments=attachments or None,
             styled=True,
+            turn_ref=assistant_turn_ref,
+            parent_turn_ref=answered_turn_ref,
         )

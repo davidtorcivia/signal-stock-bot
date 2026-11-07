@@ -124,6 +124,11 @@ class CommandResult:
     attachments: Optional[list[str]] = None  # Base64-encoded images
     dm_only: bool = False  # If True, send as DM even in group chat
     styled: bool = False   # If True, text contains markdown to be Signal-styled
+    # conversation_turns refs (`h<id>`) of the assistant turn this result
+    # carries and of the user turn it answers. Set by AskCommand; the
+    # feedback archive stores them so its rows join back to history.
+    turn_ref: Optional[str] = None
+    parent_turn_ref: Optional[str] = None
 
     @classmethod
     def error(cls, message: str) -> "CommandResult":
