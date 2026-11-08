@@ -228,6 +228,17 @@ class SignalConfig:
         self.api_url = self.api_url.rstrip("/")
 
 
+def sent_timestamp(body) -> Optional[int]:
+    """The message id from a /v2/send response. signal-cli-rest-api answers
+    with a list, one entry per sending account (`[{"timestamp": "..."}]`);
+    a bare object is accepted too. The timestamp may be a string."""
+    if isinstance(body, list):
+        body = body[0] if body else None
+    if not isinstance(body, dict) or body.get("timestamp") in (None, ""):
+        return None
+    return int(body["timestamp"])
+
+
 class SignalHandler:
     """
     Handles Signal message sending/receiving via signal-cli-rest-api.
@@ -425,8 +436,7 @@ class SignalHandler:
                 tail = recipient[-4:] if recipient and len(recipient) >= 4 else (group_id or "?")
                 logger.debug(f"Message sent successfully to {tail}")
                 try:
-                    body = await resp.json(content_type=None)
-                    return int(body["timestamp"])
+                    return sent_timestamp(await resp.json(content_type=None))
                 except Exception:
                     return None
 

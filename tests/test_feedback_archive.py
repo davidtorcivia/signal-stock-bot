@@ -66,8 +66,8 @@ async def signal_api():
 
     async def send(request):
         sent.append(await request.json())
-        # signal-cli returns the sent message's timestamp as a string.
-        return web.json_response({"timestamp": str(9_000 + len(sent))}, status=201)
+        # signal-cli-rest-api answers with a list holding the timestamp as a string.
+        return web.json_response([{"timestamp": str(9_000 + len(sent))}], status=201)
 
     async def anything_else(request):
         return web.json_response([])
@@ -514,3 +514,12 @@ async def test_backfill_folds_into_rows_captured_live(tmp_path):
     conn.close()
     assert stats["inserted"] == 1  # just the follow-up
     assert (count, with_refs) == (2, 2)
+
+
+def test_sent_timestamp_reads_the_real_send_response():
+    from src.signal.handler import sent_timestamp
+    # what signal-cli-rest-api 0.101 actually returns
+    assert sent_timestamp([{"timestamp": "1794178532040"}]) == 1794178532040
+    assert sent_timestamp({"timestamp": 17}) == 17
+    assert sent_timestamp([]) is None
+    assert sent_timestamp({}) is None
