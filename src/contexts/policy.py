@@ -34,6 +34,10 @@ class ContextPolicy:
     # Per-bot prompts for this chat, {bot_id: prompt}. Wins over
     # system_prompt for that bot, so each resident bot can get its own.
     bot_prompts: dict[int, str] = field(default_factory=dict)
+    # Per-bot provider for this chat's `ask` replies, {bot_id: {base_url,
+    # api_key, model, extra_body}}. Replaces the Claude/global writer route
+    # in this chat only; on failure the normal route answers.
+    bot_llm: dict[int, dict] = field(default_factory=dict)
     llm_intent: bool = False              # Route non-command messages through the LLM with bot+MCP tools
     # Emoji reactor: per-context override of the global setting + dedicated prompt
     reactor_enabled: bool = True          # Only matters when reactor is globally enabled

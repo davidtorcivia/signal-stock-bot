@@ -315,6 +315,7 @@ class CommandDispatcher:
                 sender_tail=(sender or "")[-4:],
                 group_id=group_id,
                 named=policy.kind != "default",
+                llm=(policy.bot_llm or {}).get(getattr(bot, "id", None)),
             ))
 
         # Movie/TV request chat: everything that isn't a command or a
@@ -927,6 +928,7 @@ class CommandDispatcher:
                 sender_tail=(sender or "")[-4:],
                 group_id=group_id,
                 named=policy.kind != "default",
+                llm=(policy.bot_llm or {}).get(getattr(bot, "id", None)),
             ))
 
         from .base import CommandContext

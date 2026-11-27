@@ -134,6 +134,11 @@ class ContextRegistry:
                         "ALTER TABLE contexts ADD COLUMN "
                         "memory_enabled INTEGER NOT NULL DEFAULT 1"
                     )
+                if "bot_llm" not in existing_cols:
+                    await db.execute(
+                        "ALTER TABLE contexts ADD COLUMN "
+                        "bot_llm TEXT NOT NULL DEFAULT '{}'"
+                    )
                 await db.execute(
                     "CREATE INDEX IF NOT EXISTS idx_contexts_key ON contexts(key)"
                 )
@@ -164,7 +169,7 @@ class ContextRegistry:
         "reactor_enabled, reactor_prompt, natural_response, "
         "deep_think_enabled, memory_writes_enabled, reactor_memory_writes, "
         "default_bot_id, transcript_logging_enabled, history_turns_override, "
-        "purge_floor_at, memory_enabled, bot_prompts"
+        "purge_floor_at, memory_enabled, bot_prompts, bot_llm"
     )
 
     @staticmethod
@@ -202,6 +207,10 @@ class ContextRegistry:
             bot_prompts=(
                 {int(k): v for k, v in json.loads(row[21] or "{}").items()}
                 if len(row) > 21 else {}
+            ),
+            bot_llm=(
+                {int(k): v for k, v in json.loads(row[22] or "{}").items()}
+                if len(row) > 22 else {}
             ),
         )
 
@@ -298,8 +307,8 @@ class ContextRegistry:
                         memory_writes_enabled,
                         reactor_memory_writes, default_bot_id,
                         transcript_logging_enabled, history_turns_override,
-                        bot_prompts, first_seen, updated_at)
-                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                        bot_prompts, bot_llm, first_seen, updated_at)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                     (
                         policy.kind,
                         policy.key,
@@ -321,6 +330,7 @@ class ContextRegistry:
                         1 if policy.transcript_logging_enabled else 0,
                         policy.history_turns_override,
                         json.dumps(policy.bot_prompts),
+                        json.dumps(policy.bot_llm),
                         now,
                         now,
                     ),
@@ -342,6 +352,7 @@ class ContextRegistry:
                            transcript_logging_enabled = ?,
                            history_turns_override = ?,
                            bot_prompts = ?,
+                           bot_llm = ?,
                            updated_at = ?
                        WHERE id = ?""",
                     (
@@ -363,6 +374,7 @@ class ContextRegistry:
                         1 if policy.transcript_logging_enabled else 0,
                         policy.history_turns_override,
                         json.dumps(policy.bot_prompts),
+                        json.dumps(policy.bot_llm),
                         now,
                         policy.id,
                     ),
