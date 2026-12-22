@@ -5,6 +5,7 @@ Stock-related command implementations.
 import asyncio
 import logging
 import re
+import textwrap
 from datetime import datetime
 from typing import Optional
 from zoneinfo import ZoneInfo
@@ -415,27 +416,43 @@ class HelpCommand(BaseCommand):
     name = "help"
     aliases = ["h", "?", "commands"]
     description = "Show available commands"
-    usage = "!help [command | question]"
+    usage = "!help [topic | command | question]"
 
-    # Logical groupings for the bare `!help` listing. Each command name is
-    # mapped to a category; unknown commands fall into "Other". Order here
-    # is the display order of categories.
-    CATEGORIES: list[tuple[str, list[str]]] = [
-        ("Markets", [
-            "price", "quote", "info", "market", "crypto", "forex", "futures",
-            "option", "chain", "status",
+    # (word for `!help <word>`, title, commands), in display order. Commands
+    # listed nowhere show under "Other".
+    CATEGORIES: list[tuple[str, str, list[str]]] = [
+        ("markets", "Markets", [
+            "price", "quote", "info", "market", "crypto", "forex", "future",
+            "status",
         ]),
-        ("Charts & TA", [
+        ("research", "Research", [
+            "news", "earnings", "dividend", "rating", "insider", "short", "corr",
+        ]),
+        ("charts", "Charts & TA", [
             "chart", "ta", "tldr", "rsi", "sma", "macd", "support",
         ]),
-        ("Earnings & News", ["earnings", "dividend", "news"]),
-        ("Watchlist & Alerts", ["watch", "alert"]),
-        ("Analytics", ["rating", "insider", "short", "corr"]),
-        ("Economy", ["economy"]),
-        ("Woo", ["tarot"]),
-        ("AI", ["ask"]),
-        ("System", ["help", "metrics", "cache", "admin"]),
+        ("options", "Options", ["option", "chain", "skew", "flow", "rvol"]),
+        ("macro", "Macro", ["economy", "credit", "pricedin", "kalshi"]),
+        ("games", "Games", [
+            "predict", "predictions", "resolve", "leaderboard",
+            "portfolio", "pnl", "trades", "tip",
+        ]),
+        ("woo", "Woo", ["tarot", "iching", "numerology"]),
+        ("personal", "Personal", ["name", "watch", "alert", "ask"]),
     ]
+
+    # What a bare `!help` suggests: (command it needs, what to type).
+    EXAMPLES = [
+        ("price", "$AAPL"),
+        ("chart", "!chart TSLA 1y"),
+        ("predict", "!predict AAPL above $200 by June 1"),
+        ("alert", "!alert AAPL above 200"),
+        ("tarot", "!tarot should I sell?"),
+        ("name", "!name Dave"),
+    ]
+
+    # A chat with no more commands than this gets the list straight away.
+    SHORT_LIST = 8
 
     def __init__(
         self,
@@ -465,11 +482,16 @@ class HelpCommand(BaseCommand):
         visible = self._visible_commands(ctx.policy)
 
         if not ctx.args:
-            return self._render_overview(visible)
+            return self._render_overview(ctx, visible)
 
-        # Single-token arg that matches a visible command → detailed help
+        # Single-token arg that matches a visible command → detailed help.
+        # A topic beats an alias, so "macro" is the topic, not !economy.
         if len(ctx.args) == 1:
-            cmd_name = ctx.args[0].lower()
+            cmd_name = ctx.args[0].lower().lstrip("!")
+            if cmd_name not in self._commands:
+                topic = self._render_topic(visible, cmd_name)
+                if topic is not None:
+                    return topic
             for cmd in visible.values():
                 if cmd.matches(cmd_name):
                     aliases = (
@@ -499,44 +521,66 @@ class HelpCommand(BaseCommand):
         # to the LLM if available; otherwise nudge the user toward !help.
         return await self._answer_question(visible, " ".join(ctx.args))
 
-    def _render_overview(self, visible: dict[str, BaseCommand]) -> CommandResult:
-        """Group-by-category listing of every command visible in this chat."""
-        if not visible:
-            return CommandResult.ok(
-                f"⌘ {self.bot_name}\n\nNo commands available in this chat."
+    @staticmethod
+    def _talk_line(ctx: CommandContext, bot_name: str) -> str:
+        """How to talk to the bot, in chats where talking to it works."""
+        if not getattr(ctx.policy, "llm_intent", False):
+            return ""
+        if not ctx.is_group:
+            return "Just talk to me, no commands needed.\n\n"
+        return (
+            f"Just talk to me: \"{bot_name}, how's NVDA doing?\" or reply to "
+            f"one of my messages.\n\n"
+        )
+
+    def _buckets(self, visible: dict) -> list[tuple[str, str, list[BaseCommand]]]:
+        """(word, title, commands) for every topic with something to show."""
+        out, seen = [], set()
+        for word, title, names in self.CATEGORIES:
+            out.append((word, title, [visible[n] for n in names if n in visible]))
+            seen.update(names)
+        out.append(("other", "Other", [c for n, c in visible.items() if n not in seen]))
+        return [bucket for bucket in out if bucket[2]]
+
+    @staticmethod
+    def _command_line(cmd: BaseCommand) -> str:
+        # Some descriptions run on for the model's benefit; one line will do.
+        first = re.split(r"(?<=[.:])\s|\s\(", cmd.description)[0].rstrip(".:")
+        return f"  !{cmd.name} — {textwrap.shorten(first, 64, placeholder='…')}"
+
+    def _render_topic(self, visible: dict, word: str) -> Optional[CommandResult]:
+        """`!help charts` or `!help all`. None when `word` isn't a topic."""
+        if word not in ("all", "other", *(c[0] for c in self.CATEGORIES)):
+            return None
+        chosen = [b for b in self._buckets(visible) if word in ("all", b[0])]
+        if not chosen:
+            return CommandResult.error(
+                "Nothing under that in this chat. Try !help to see what is."
             )
-
-        # Bucket commands by category; preserve declaration order within each.
-        seen: set[str] = set()
-        buckets: list[tuple[str, list[BaseCommand]]] = []
-        for category, names in self.CATEGORIES:
-            entries = []
-            for name in names:
-                if name in visible and name not in seen:
-                    entries.append(visible[name])
-                    seen.add(name)
-            if entries:
-                buckets.append((category, entries))
-
-        # Anything not categorized
-        leftovers = [c for n, c in visible.items() if n not in seen]
-        if leftovers:
-            buckets.append(("Other", leftovers))
-
-        lines = [f"⌘ {self.bot_name} — available here:"]
-        for category, entries in buckets:
-            lines.append("")
-            lines.append(f"› {category}")
-            for cmd in entries:
-                lines.append(f"  !{cmd.name} — {cmd.description}")
-
-        lines.append("")
-        lines.append("› Tips")
-        lines.append("  $AAPL in any message for a quick price")
-        lines.append("  !help <command> for detailed usage")
-        lines.append("  !help <question> to ask in plain language")
-
+        lines = []
+        for _, title, commands in chosen:
+            lines += [f"› {title}", *map(self._command_line, commands), ""]
+        lines.append("!help <command> shows how to use one.")
         return CommandResult.ok("\n".join(lines))
+
+    def _render_overview(
+        self, ctx: CommandContext, visible: dict[str, BaseCommand],
+    ) -> CommandResult:
+        """A few things to try, and the topics to look under for the rest."""
+        bot_name = getattr(ctx.bot, "display_name", None) or self.bot_name
+        intro = f"⌘ {bot_name}\n\n{self._talk_line(ctx, bot_name)}"
+        if not visible:
+            return CommandResult.ok(f"{intro}No commands available in this chat.")
+        if len(visible) <= self.SHORT_LIST:
+            lines = [self._command_line(c) for _, _, cs in self._buckets(visible) for c in cs]
+            return CommandResult.ok(
+                f"{intro}Commands here:\n" + "\n".join(lines)
+                + "\n\n!help <command> shows how to use one."
+            )
+        examples = [f"  {text}" for name, text in self.EXAMPLES if name in visible]
+        tries = "Try:\n" + "\n".join(examples) + "\n\n" if examples else ""
+        topics = ", ".join(word for word, _, _ in self._buckets(visible))
+        return CommandResult.ok(f"{intro}{tries}More: !help {topics}, or all")
 
     async def _answer_question(
         self,
