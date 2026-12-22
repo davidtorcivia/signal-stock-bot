@@ -151,7 +151,8 @@ def _market_line(market: dict, label: Optional[str] = None) -> str:
 
 
 def _tokens(query: str) -> list[str]:
-    return [t for t in query.lower().split() if t]
+    # "$150,000" and "150000" are the same strike
+    return re.sub(r"[$,]", "", query.lower()).split()
 
 
 def _hits(tokens: list[str], hay: str) -> int:
@@ -166,7 +167,7 @@ def _event_haystack(ev: dict) -> str:
             *(m.get("yes_sub_title") for m in ev.get("markets") or []),
         )
         if part
-    )
+    ).replace(",", "")
 
 
 def _series_haystack(series: dict) -> str:
@@ -433,7 +434,11 @@ class KalshiCommand(BaseCommand):
         catalog, index = await asyncio.gather(
             self._series_catalog(), self._event_index(),
         )
-        series = _match_series(catalog, query, _SERIES_FANOUT)
+        tokens = _tokens(query)
+        # Years and strikes name an event, never the series it belongs to.
+        words = [t for t in tokens if not t.isdigit()]
+        has_number = len(words) < len(tokens)
+        series = _match_series(catalog, " ".join(words), _SERIES_FANOUT)
         # Sequential on purpose: four concurrent hits on top of a cold
         # index sweep is exactly the shape Kalshi's per-IP throttle
         # punishes, and these are ~150ms each.
@@ -449,16 +454,20 @@ class KalshiCommand(BaseCommand):
                 if key not in seen:
                     seen.add(key)
                     merged.append(ev)
-        tokens = _tokens(query)
-        index_full_match = False
         for ev in _match_events(index, query, count):
-            if _hits(tokens, _event_haystack(ev)) == len(tokens):
-                index_full_match = True
             key = ev.get("event_ticker") or ""
             if key not in seen:
                 seen.add(key)
                 merged.append(ev)
-        exact = any(bool(evs) for evs in per_series) or index_full_match
+
+        def full_match(ev: dict) -> bool:
+            return _hits(tokens, _event_haystack(ev)) == len(tokens)
+
+        exact = any(full_match(ev) for ev in merged)
+        if has_number:
+            merged.sort(key=full_match, reverse=True)
+        else:
+            exact = exact or any(bool(evs) for evs in per_series)
         return merged[:count], exact
 
     # ------------------------------------------------------------- lookups
@@ -507,10 +516,12 @@ class KalshiCommand(BaseCommand):
                 if nxt.isdigit():
                     count = max(1, min(10, int(nxt)))
                 continue
-            if arg.isdigit() and terms:
-                count = max(1, min(10, int(arg)))
-                continue
             terms.append(arg)
+
+        # "shutdown 8" asks for 8 results; "election 2028" and "bitcoin
+        # 150000" are asking about that number.
+        if len(terms) > 1 and terms[-1].isdecimal() and 1 <= int(terms[-1]) <= 10:
+            count = int(terms.pop())
 
         if not terms:
             return CommandResult.error(
