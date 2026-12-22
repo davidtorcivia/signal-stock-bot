@@ -290,7 +290,7 @@ def ensure_tool_result_envelope(
         "tool": name,
         "source": name,
         "observed_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
-        "freshness": "live" if is_read_only_tool(name) else "not_applicable",
+        "freshness": "just_fetched" if is_read_only_tool(name) else "not_applicable",
         "data": data,
         "truncated": truncated,
         "warning": "full result stored out of band" if truncated else None,

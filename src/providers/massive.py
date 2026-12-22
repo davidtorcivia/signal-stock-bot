@@ -5,7 +5,7 @@ Supports Stocks, Options, Futures, Forex, Crypto, and Economy data.
 
 import logging
 import re
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Optional, Dict, Any
 
 import aiohttp
@@ -141,6 +141,10 @@ class MassiveProvider(BaseProvider):
             high=day.get("h"),
             low=day.get("l"),
             prev_close=prev_close or None,
+            market_time=(
+                datetime.fromtimestamp(ts_ns / 1e9, tz=timezone.utc)
+                if ts_ns and last_trade.get("p") else None
+            ),
         )
 
     async def get_quotes(self, symbols: list[str]) -> dict[str, Quote]:

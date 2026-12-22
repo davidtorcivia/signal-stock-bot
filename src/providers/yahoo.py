@@ -15,7 +15,8 @@ open interest and implied vol, but no greeks.
 import logging
 import math
 import re
-from datetime import date, datetime
+from datetime import date, datetime, timezone
+from typing import Optional
 
 import yfinance as yf
 from yfinance.exceptions import YFRateLimitError
@@ -78,6 +79,42 @@ def _atm_pivot(calls_frame):
         return None
 
 
+def _epoch(value) -> Optional[datetime]:
+    """Yahoo's epoch seconds as UTC. Some replies carry display text instead."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or value <= 0:
+        return None
+    try:
+        return datetime.fromtimestamp(value, tz=timezone.utc)
+    except (OverflowError, OSError, ValueError):
+        return None
+
+
+_MARKET_STATES = {
+    "REGULAR": "regular", "PRE": "pre", "POST": "post",
+    "PREPRE": "closed", "POSTPOST": "closed", "CLOSED": "closed",
+}
+
+
+def _session_fields(info: dict) -> dict:
+    """When the price traded, and any trade outside the regular session."""
+    state = _MARKET_STATES.get(str(info.get("marketState") or "").upper())
+    traded = _epoch(info.get("regularMarketTime"))
+    fields = {"market_time": traded, "market_state": state}
+    if state not in ("pre", "post", "closed"):
+        return fields
+    prefix, label = (
+        ("preMarket", "Pre-market") if state == "pre"
+        else ("postMarket", "After hours")
+    )
+    price = _finite_float(info.get(f"{prefix}Price"))
+    at = _epoch(info.get(f"{prefix}Time"))
+    # Yahoo can leave an earlier session's figure in place.
+    stale = at is not None and traded is not None and at < traded
+    if price and price > 0 and not stale:
+        fields.update(extended_price=price, extended_label=label)
+    return fields
+
+
 class YahooFinanceProvider(BaseProvider):
     name = "yahoo"
     capabilities = {
@@ -117,6 +154,7 @@ class YahooFinanceProvider(BaseProvider):
                     prev_close=prev_close,
                     market_cap=info.get('marketCap'),
                     name=info.get('shortName'),
+                    **_session_fields(info),
                 )
         except Exception as e:
             logger.debug(f"Info lookup failed for {symbol}, trying fast_info: {e}")

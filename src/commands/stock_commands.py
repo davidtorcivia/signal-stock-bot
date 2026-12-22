@@ -78,9 +78,36 @@ def get_timestamp() -> str:
     return f"{hour}:{now.strftime('%M %p')} ET"
 
 
-def format_timestamp() -> str:
-    """Get formatted timestamp line for responses."""
-    return f"{Symbols.TIME} as of {get_timestamp()}"
+def _clock(when: datetime) -> str:
+    """`4:00 PM ET`, with the day in front when it isn't today."""
+    when = when.astimezone(ET)
+    clock = f"{when.strftime('%I').lstrip('0')}:{when.strftime('%M %p')} ET"
+    if when.date() == datetime.now(ET).date():
+        return clock
+    return f"{when.strftime('%a %b')} {when.day}, {clock}"
+
+
+def quote_time_line(quotes) -> str:
+    """When these prices traded, or when we looked if that isn't known."""
+    stamps = {
+        _clock(q.market_time) if q.market_time else None for q in quotes
+    }
+    if len(stamps) == 1 and None not in stamps:
+        return f"{Symbols.TIME} as of {stamps.pop()}"
+    return f"{Symbols.TIME} checked {get_timestamp()}"
+
+
+def extended_line(quote) -> Optional[str]:
+    """The pre-market or after-hours price, or a note that trading is shut."""
+    if quote.extended_price is not None:
+        pct = quote.extended_change_percent or 0.0
+        return (
+            f"{quote.extended_label}: {format_price(quote.extended_price)} "
+            f"({pct:+.2f}%)"
+        )
+    if quote.market_state in ("pre", "post", "closed"):
+        return "Market closed"
+    return None
 
 
 # Valid symbol pattern: alphanumeric, dots, hyphens, carets (for indices), = (for futures/currencies)
@@ -154,6 +181,7 @@ class PriceCommand(BaseCommand):
 • Current Price: The last traded price.
 • Change: How much the price moved today ($ and %).
 • Volume: Number of shares traded. High volume = high interest.
+• After hours / Pre-market: The latest trade outside 9:30-4:00 ET, when there is one.
 
 **Pro Tips:**
 • Green (▲) means the stock is up today.
@@ -195,13 +223,15 @@ class PriceCommand(BaseCommand):
                 quote = await self.providers.get_quote(symbols[0])
                 name_display = f"{quote.name} ({quote.symbol})" if quote.name else quote.symbol
                 
-                return CommandResult.ok(
-                    f"{name_display}\n"
-                    f"{Symbols.PRICE} {format_price(quote.price)}\n"
-                    f"{format_change(quote.change, quote.change_percent)}\n"
-                    f"{Symbols.VOLUME} Vol: {format_number(quote.volume)}\n"
-                    f"{format_timestamp()}"
-                )
+                lines = [
+                    name_display,
+                    f"{Symbols.PRICE} {format_price(quote.price)}",
+                    format_change(quote.change, quote.change_percent),
+                    f"{Symbols.VOLUME} Vol: {format_number(quote.volume)}",
+                    quote_time_line([quote]),
+                    extended_line(quote),
+                ]
+                return CommandResult.ok("\n".join(filter(None, lines)))
             else:
                 quotes = await self.providers.get_quotes(symbols)
                 if not quotes:
@@ -217,10 +247,14 @@ class PriceCommand(BaseCommand):
                             f"{indicator} {q.symbol}: {format_price(q.price)} "
                             f"({sign}{q.change_percent:.2f}% 1d)"
                         )
+                        extended = extended_line(q)
+                        if extended:
+                            lines[-1] += f" {Symbols.DOT} {extended}"
                     else:
                         lines.append(f"{Symbols.GRAY} {symbol}: Not found")
                 
-                lines.append(f"\n{format_timestamp()}")
+                shown = [quotes[s] for s in symbols if s in quotes]
+                lines.append(f"\n{quote_time_line(shown)}")
                 return CommandResult.ok("\n".join(lines))
                 
         except SymbolNotFoundError:
@@ -284,6 +318,11 @@ class QuoteCommand(BaseCommand):
             
             if quote.market_cap:
                 lines.append(f"Market Cap: {format_number(quote.market_cap, '$')}")
+            
+            lines.append(quote_time_line([quote]))
+            extended = extended_line(quote)
+            if extended:
+                lines.append(extended)
             
             return CommandResult.ok("\n".join(lines))
             
@@ -1545,6 +1584,7 @@ Each bar shows:
             
             # Get current quote for title
             day_change_pct = None
+            quote = None
             try:
                 quote = await self.providers.get_quote(symbol)
                 current_price = quote.price
@@ -1605,7 +1645,7 @@ Each bar shows:
                 f"{name} ({symbol}){indicator_str}\n"
                 f"{Symbols.PRICE} {format_price(current_price)} "
                 f"{indicator} {sign}{period_change_pct:.2f}% {period_label}\n"
-                f"{format_timestamp()}"
+                f"{quote_time_line([quote] if quote else [])}"
             )
             
             return CommandResult.with_chart(caption, chart_base64)

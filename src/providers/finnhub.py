@@ -10,7 +10,7 @@ Get API key: https://finnhub.io
 
 import asyncio
 import logging
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from typing import Optional
 
 import aiohttp
@@ -86,6 +86,7 @@ class FinnhubProvider(BaseProvider):
         change = price - prev_close
         change_pct = (change / prev_close * 100) if prev_close else 0
         
+        traded = data.get('t')
         return Quote(
             symbol=symbol.upper(),
             price=price,
@@ -98,6 +99,9 @@ class FinnhubProvider(BaseProvider):
             high=data.get('h'),
             low=data.get('l'),
             prev_close=prev_close,
+            market_time=(
+                datetime.fromtimestamp(traded, tz=timezone.utc) if traded else None
+            ),
         )
     
     async def get_quotes(self, symbols: list[str]) -> dict[str, Quote]:

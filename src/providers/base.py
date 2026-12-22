@@ -46,6 +46,20 @@ class Quote:
     market_cap: Optional[int] = None
     name: Optional[str] = None
 
+    # When `price` last traded, timezone-aware. `timestamp` is when we asked.
+    market_time: Optional[datetime] = None
+    # "pre", "regular", "post" or "closed"; None when the provider doesn't say
+    market_state: Optional[str] = None
+    # Pre-market or after-hours trade. `price` stays the regular-session price.
+    extended_price: Optional[float] = None
+    extended_label: Optional[str] = None
+
+    @property
+    def extended_change_percent(self) -> Optional[float]:
+        if self.extended_price is None or not self.price:
+            return None
+        return (self.extended_price - self.price) / self.price * 100
+
 
 @dataclass
 class HistoricalBar:
