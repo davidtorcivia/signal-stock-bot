@@ -130,7 +130,7 @@ MEDIA_KEYS = {
 # All keys that the admin UI is allowed to write. Anything else is rejected.
 # Written by `!admin claude mute`, not shown on the settings form (a stale
 # form save would otherwise undo a mute).
-COMMAND_KEYS = {"anthropic_alerts_muted_until"}
+COMMAND_KEYS = {"anthropic_alerts_muted_until", "llm_history_turns_migrated"}
 ALLOWED_KEYS = LIVE_KEYS | MEDIA_KEYS | COMMAND_KEYS
 
 
@@ -289,6 +289,17 @@ class SettingsStore:
                 conn.execute("DELETE FROM admin_settings WHERE key = ?", (key,))
                 conn.commit()
             self._cache.pop(key, None)
+
+    def drop_unchosen_history_turns(self) -> None:
+        """Once per install: forget a stored llm_history_turns of 6.
+
+        The LLM page used to store that default on every save, when nothing
+        enforced it. A 6 saved from now on is kept."""
+        if self.get("llm_history_turns_migrated"):
+            return
+        if self.get("llm_history_turns") == 6:
+            self.delete("llm_history_turns")
+        self.set("llm_history_turns_migrated", True)
 
     def all(self) -> dict[str, Any]:
         with self._lock:

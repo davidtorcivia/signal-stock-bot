@@ -220,3 +220,14 @@ def test_blank_wsb_settings_fall_back_to_defaults(tmp_path):
     assert cfg["public_base_url"] == service.DEFAULT_PUBLIC_BASE_URL
     assert cfg["user_agent"] == service.DEFAULT_USER_AGENT
     assert cfg["indexable"] is True
+
+
+def test_unchosen_history_turns_are_dropped_once(tmp_path):
+    """The LLM page used to store its unenforced default on every save."""
+    store = SettingsStore(str(tmp_path / "s.db"))
+    store.set("llm_history_turns", 6)
+    store.drop_unchosen_history_turns()
+    assert store.get("llm_history_turns") is None
+    store.set("llm_history_turns", 6)
+    store.drop_unchosen_history_turns()
+    assert store.get("llm_history_turns") == 6

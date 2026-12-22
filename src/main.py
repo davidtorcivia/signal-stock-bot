@@ -715,6 +715,7 @@ def build_app(config: Config):
     alerts_db = AlertsDB(config.watchlist_db_path)
     context_manager = ContextManager(config.watchlist_db_path)
     settings_store = SettingsStore(config.watchlist_db_path)
+    settings_store.drop_unchosen_history_turns()
     context_registry = ContextRegistry(config.watchlist_db_path)
     memory_store = MemoryStore(config.watchlist_db_path)
     bot_registry = BotRegistry(config.watchlist_db_path)
