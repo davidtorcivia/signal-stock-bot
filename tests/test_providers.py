@@ -149,6 +149,60 @@ class TestAlphaVantageProvider:
             assert exc_info.value.retry_after == 60
 
 
+class TestCacheLifetimes:
+    """Prices and bars must not outlive their usefulness: paper trades
+    fill at cached quotes and the TA commands read the last bar."""
+
+    @pytest.fixture
+    def cached(self, monkeypatch):
+        """(manager, provider, advance) over a clean cache and a fake clock"""
+        import time as real_time
+        clock = [real_time.time()]
+        monkeypatch.setattr("src.cache.time.time", lambda: clock[0])
+        manager = ProviderManager()
+        manager._cache.clear_all()
+        provider = MagicMock()
+        provider.name = "yahoo"
+        provider.capabilities = {
+            ProviderCapability.QUOTE, ProviderCapability.HISTORICAL,
+        }
+        provider.get_quote = AsyncMock(return_value=MagicMock())
+        provider.get_historical = AsyncMock(return_value=[MagicMock()])
+        manager.add_provider(provider)
+
+        def advance(seconds):
+            clock[0] += seconds
+
+        yield manager, provider, advance
+        manager._cache.clear_all()
+
+    @pytest.mark.asyncio
+    async def test_quote_is_refetched_after_a_minute(self, cached):
+        manager, provider, advance = cached
+        await manager.get_quote("NVDA")
+        advance(30)
+        await manager.get_quote("NVDA")
+        assert provider.get_quote.await_count == 1
+        advance(31)
+        await manager.get_quote("NVDA")
+        assert provider.get_quote.await_count == 2
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("period, interval, lifetime", [
+        ("1d", "5m", 60), ("1mo", "1h", 60),
+        ("1y", "1d", 600), ("max", "1mo", 600),
+    ])
+    async def test_history_is_refetched(self, cached, period, interval, lifetime):
+        manager, provider, advance = cached
+        await manager.get_historical("NVDA", period, interval)
+        advance(lifetime - 1)
+        await manager.get_historical("NVDA", period, interval)
+        assert provider.get_historical.await_count == 1
+        advance(2)
+        await manager.get_historical("NVDA", period, interval)
+        assert provider.get_historical.await_count == 2
+
+
 class TestProviderManager:
     """Tests for provider manager"""
     

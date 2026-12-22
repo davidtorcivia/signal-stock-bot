@@ -25,7 +25,7 @@ from .base import (
     ProviderError,
     RateLimitError,
 )
-from ..cache import get_cache_manager, get_metrics, TTLCache
+from ..cache import CacheTTL, get_cache_manager, get_metrics, TTLCache
 
 logger = logging.getLogger(__name__)
 
@@ -242,7 +242,12 @@ class ProviderManager:
                 
                 # Cache successful result
                 if self._enable_cache and self._cache:
-                    self._cache.historical.set(cache_key, bars)
+                    # Minute and hour bars ("5m", "1h"); "1mo" ends in "o".
+                    intraday = interval[-1:] in ("m", "h")
+                    self._cache.historical.set(
+                        cache_key, bars,
+                        ttl=CacheTTL.INTRADAY_BARS if intraday else None,
+                    )
                 
                 return bars
                 

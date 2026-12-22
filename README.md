@@ -923,12 +923,12 @@ Providers are tried in priority order. When one is rate-limited, the next is use
 | Data Type | TTL |
 |-----------|-----|
 | Intraday quotes | 60 seconds |
-| Daily quotes | 5 minutes |
+| Daily quotes | 60 seconds |
 | Charts | 5 minutes |
 | News | 10 minutes |
 | Fundamentals | 1 hour |
 | Earnings | 1 hour |
-| Historical data | 24 hours |
+| Historical data | 10 minutes (60 seconds for intraday bars) |
 
 ---
 

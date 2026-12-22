@@ -1465,16 +1465,21 @@ Each bar shows:
                     chart_options.comparison_symbol = None
             
             # Get current quote for title
+            day_change_pct = None
             try:
                 quote = await self.providers.get_quote(symbol)
                 current_price = quote.price
                 name = quote.name or symbol
+                day_change_pct = quote.change_percent
             except Exception:
                 current_price = bars[-1].close
                 name = symbol
             
-            # Calculate period change from chart data
-            period_change_pct = ((bars[-1].close - bars[0].open) / bars[0].open) * 100
+            # A 1d chart shows the day's change as !price does, from the
+            # previous close; other periods run from the first bar.
+            period_change_pct = ((current_price - bars[0].open) / bars[0].open) * 100
+            if period == "1d" and day_change_pct is not None:
+                period_change_pct = day_change_pct
             
             # Period label
             period_labels = {

@@ -4,8 +4,10 @@ Tests for bot commands.
 
 import pytest
 from datetime import datetime
+from unittest.mock import AsyncMock, MagicMock, patch
 
 from src.commands import (
+    ChartCommand,
     CommandDispatcher,
     CommandContext,
     PriceCommand,
@@ -13,7 +15,7 @@ from src.commands import (
     MarketCommand,
     HelpCommand,
 )
-from src.providers import Quote, Fundamentals, SymbolNotFoundError
+from src.providers import HistoricalBar, Quote, Fundamentals, SymbolNotFoundError
 
 
 class TestCommandDispatcher:
@@ -348,3 +350,37 @@ class TestCommandAliases:
         
         assert result is not None
         assert result.success
+
+
+class TestChartCaption:
+    """The change in a chart caption has to match the price beside it"""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("period, expected", [
+        ("1d", "$110.00 ▼ -2.80% 1d"),   # the day's change, as in !price
+        ("1m", "$110.00 ▲ +10.00% 1m"),  # first bar's open to the live price
+    ])
+    async def test_change_agrees_with_price(
+        self, mock_provider_manager, period, expected,
+    ):
+        now = datetime.now()
+        mock_provider_manager.get_historical.return_value = [
+            HistoricalBar(now, 100.0, 101.0, 99.0, 100.0, 1),
+            HistoricalBar(now, 100.0, 101.0, 99.0, 100.2, 1),
+        ]
+        mock_provider_manager.get_quote.return_value = Quote(
+            symbol="NVDA", price=110.0, change=-3.17, change_percent=-2.80,
+            volume=1, timestamp=now, provider="yahoo", name="NVIDIA",
+        )
+        command = ChartCommand(mock_provider_manager)
+        command._generator = MagicMock(generate=MagicMock(return_value="png"))
+        with patch(
+            "src.utils.resolve_symbol", AsyncMock(return_value=("NVDA", None)),
+        ):
+            result = await command.execute(CommandContext(
+                sender="+15551234567", group_id=None,
+                raw_message=f"!chart NVDA {period}", command="chart",
+                args=["NVDA", period],
+            ))
+        assert result.success
+        assert expected in result.text
