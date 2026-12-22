@@ -476,9 +476,15 @@ class HelpCommand(BaseCommand):
                         f"\nAliases: {', '.join(cmd.aliases)}"
                         if cmd.aliases else ""
                     )
+                    explanation = (
+                        f"{cmd.help_explanation}\n\n"
+                        if cmd.help_explanation != BaseCommand.help_explanation
+                        else ""
+                    )
                     return CommandResult.ok(
                         f"⌘ !{cmd.name}{aliases}\n\n"
                         f"{cmd.description}\n\n"
+                        f"{explanation}"
                         f"Usage: {cmd.usage}"
                     )
             # Single-token arg that names a known-but-denied command

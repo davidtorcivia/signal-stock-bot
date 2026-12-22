@@ -287,6 +287,20 @@ class TestHelpCommand:
         assert "Usage" in result.text
     
     @pytest.mark.asyncio
+    async def test_specific_help_includes_the_long_explanation(self, dispatcher):
+        """!help quote says what !quote -help says"""
+        result = await dispatcher.dispatch(
+            sender="+15551234567", message="!help quote",
+        )
+        assert QuoteCommand.help_explanation in result.text
+
+        # StatusCommand has none; don't print the placeholder
+        result = await dispatcher.dispatch(
+            sender="+15551234567", message="!help status",
+        )
+        assert "No simplified explanation" not in result.text
+
+    @pytest.mark.asyncio
     async def test_help_unknown_command(self, dispatcher):
         """Test help for unknown command"""
         result = await dispatcher.dispatch(
