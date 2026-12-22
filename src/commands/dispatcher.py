@@ -119,6 +119,11 @@ CORN_PATTERN = re.compile(r'\bcorn\b', re.IGNORECASE)
 # "!word" that would otherwise start the next command in a chain.
 FREE_TEXT_COMMANDS = frozenset({"ask", "predict"})
 
+# Commands whose first word is never a ticker, however much it looks like one.
+_NOT_ABOUT_A_SYMBOL = frozenset({
+    "ask", "help", "iching", "name", "numerology", "predictions", "tarot",
+})
+
 
 class CommandDispatcher:
     """
@@ -859,7 +864,8 @@ class CommandDispatcher:
             return
             
         symbol = None
-        if args:
+        # "!name Dave" doesn't make DAVE the stock "it" means next.
+        if args and self.commands[command].name not in _NOT_ABOUT_A_SYMBOL:
             candidate = args[0].upper()
             if candidate.isalpha() and 2 <= len(candidate) <= 6:
                 symbol = candidate

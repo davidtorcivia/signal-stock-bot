@@ -306,6 +306,7 @@ Help text explains:
 | Command | Aliases | Description |
 |---------|---------|-------------|
 | `!ask <question>` | `!a` | Send a question to the configured LLM with bot + MCP tools available |
+| `!name [name]` | `!callme` | Choose what the bot calls you, in every chat. "Call me Dave" works too. A name someone else has is refused, because two people sharing a name share memories |
 | `!ask reset` | — | Clear conversation history for the current chat |
 
 The `!ask` alias is editable from `/admin/llm` (default `ask`, but `!ai`, `!sigil`, etc. all work the same). See [LLM Integration](#llm-integration).
@@ -481,7 +482,7 @@ For internet exposure, put Caddy/nginx in front for TLS and set `SESSION_COOKIE_
 | `/admin/contexts/<id>/memories` | Browse / add / edit / delete the per-context memory store rows |
 | `/admin/predictions` | Aggregate counters, per-context leaderboards, upcoming deadlines, recent feed; per-row "resolve now" / "override verdict" / "revert to pending" actions |
 | `/admin/media` | Request groups, Radarr / Sonarr / Emby connections, file swapping, which chats can search Emby, pending requests |
-| `/admin/users` | Map sender hashes → display names so attribution + memory subjects work without users typing their own name |
+| `/admin/users` | Map sender hashes → display names. People can set their own with `!name`; this page covers everyone else, and links one person's two accounts by giving both the same name |
 | `/admin/live` | Live event stream (SSE) — every inbound message, command result, reactor decision, prediction resolution, oracle post |
 
 ---

@@ -166,6 +166,10 @@ class BaseCommand(ABC):
     
     help_explanation: str = "No simplified explanation available."
 
+    # What the model is told this command does, when that has to differ from
+    # what !help tells people.
+    tool_description: str = ""
+
     @abstractmethod
     async def execute(self, ctx: CommandContext) -> CommandResult:
         """Execute the command and return a result"""

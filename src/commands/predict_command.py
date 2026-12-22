@@ -43,6 +43,7 @@ from ..predictions import (
 )
 from ..utils import resolve_offline
 from .base import BaseCommand, CommandContext, CommandResult
+from .name_command import name_hint
 
 logger = logging.getLogger(__name__)
 
@@ -611,10 +612,11 @@ class PredictCommand(BaseCommand):
             return CommandResult.error(err)
         assert parsed is not None  # extract_prediction guarantees this when err is None
 
+        label = self._label(ctx.sender)
         try:
             pred_id = await self.store.create(
                 user_hash=hash_phone(ctx.sender),
-                user_label=self._label(ctx.sender),
+                user_label=label,
                 group_id=ctx.group_id,
                 context_key=ctx.context_key(),
                 claim=parsed["claim"],
@@ -638,10 +640,11 @@ class PredictCommand(BaseCommand):
             f"✓ #{pred_id} logged: \"{parsed['claim']}\"\n"
             f"  Due {pretty_deadline}{kind_note}\n"
             f"  Anyone can `!resolve {pred_id} right|wrong|unclear` later."
+            f"{name_hint(ctx, label)}"
         )
 
 
-def _live_label(name_registry, user_hash: str, fallback: str) -> str:
+def live_label(name_registry, user_hash: str, fallback: str) -> str:
     """Prefer the registry's current name over the stored label.
 
     Stored labels freeze at prediction-creation time; if a user
@@ -686,7 +689,7 @@ class PredictionsCommand(BaseCommand):
             # the bots and anyone without a registered name ("...4137").
             # One person can be several rows: they have a hash per account.
             people = [
-                (_live_label(self.name_registry, r["user_hash"], r["label"]), r)
+                (live_label(self.name_registry, r["user_hash"], r["label"]), r)
                 for r in await self.store.leaderboard(ctx.context_key(), limit=1000)
             ]
             wanted = name.strip(".").lower()
@@ -818,8 +821,9 @@ class ResolveCommand(BaseCommand):
             )
             record_str = ""
             if record["accuracy"] is not None:
+                label = live_label(self.name_registry, pred.user_hash, pred.user_label)
                 record_str = (
-                    f"\n  {pred.user_label}'s record: {record['right']}/"
+                    f"\n  {label}'s record: {record['right']}/"
                     f"{record['right'] + record['wrong']} "
                     f"({int(record['accuracy'] * 100)}%)"
                 )
@@ -875,7 +879,7 @@ class LeaderboardCommand(BaseCommand):
         for i, r in enumerate(scoring, 1):
             judged = r["right"] + r["wrong"]
             pct = int(r["accuracy"] * 100)
-            label = _live_label(self.name_registry, r["user_hash"], r["label"])
+            label = live_label(self.name_registry, r["user_hash"], r["label"])
             lines.append(
                 f"  {i}. {label:<14} {r['right']}/{judged} ({pct}%)"
             )

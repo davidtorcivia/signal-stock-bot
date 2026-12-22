@@ -27,6 +27,7 @@ import time
 from typing import Optional
 
 from .commands.base import CommandContext
+from .commands.predict_command import live_label
 from .contexts.policy import ContextPolicy, MODE_ALLOW_ALL, MODE_ALLOW_LIST
 from .llm.mcp_broker import (
     MCP_BROKER_TOOLS,
@@ -144,8 +145,10 @@ class PredictionResolver:
         bot_phone: str = "",
         interval_seconds: int = 900,  # 15 min
         bot_registry=None,
+        name_registry=None,
     ):
         self.store = store
+        self.name_registry = name_registry
         self.providers = provider_manager
         # Prefer the pool — per-bot phone routing — but accept a bare
         # handler for tests and legacy single-bot wiring. When both are
@@ -178,6 +181,9 @@ class PredictionResolver:
         # In memory on purpose: a restart only postpones giving up.
         self._misses: dict[int, int] = {}
         self._last_judged: dict[int, float] = {}
+
+    def _label(self, pred: Prediction) -> str:
+        return live_label(self.name_registry, pred.user_hash, pred.user_label)
 
     async def run_forever(self) -> None:
         logger.info(
@@ -276,7 +282,7 @@ class PredictionResolver:
             logger.warning(f"Resolver: gave up on #{pred.id} ({pred.claim!r})")
             await self._post(
                 pred,
-                f"⏰ Prediction #{pred.id} by {pred.user_label} couldn't be "
+                f"⏰ Prediction #{pred.id} by {self._label(pred)} couldn't be "
                 f"judged, so it's closed and won't count:\n"
                 f"  \"{pred.claim}\"",
             )
@@ -342,7 +348,7 @@ class PredictionResolver:
 
         user_content = (
             f"Prediction: \"{pred.claim}\"\n"
-            f"Made by [{pred.user_label}]\n"
+            f"Made by [{self._label(pred)}]\n"
             f"Deadline (now passed): "
             f"{_iso(pred.deadline_utc)}\n\n"
             f"Judge it now."
@@ -579,12 +585,12 @@ class PredictionResolver:
         if record["accuracy"] is not None and (record["right"] + record["wrong"]):
             judged = record["right"] + record["wrong"]
             record_str = (
-                f"\n  {pred.user_label}'s record: {record['right']}/{judged} "
+                f"\n  {self._label(pred)}'s record: {record['right']}/{judged} "
                 f"({int(record['accuracy'] * 100)}%)"
             )
         emoji = VERDICT_EMOJI.get(verdict, "•")
         text = (
-            f"⏰ Prediction #{pred.id} by {pred.user_label} is in:\n"
+            f"⏰ Prediction #{pred.id} by {self._label(pred)} is in:\n"
             f"  \"{pred.claim}\"\n\n"
             f"  {emoji} {verdict.upper()}{f' — {note}' if note else ''}"
             f"{record_str}"

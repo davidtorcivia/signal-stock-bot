@@ -376,6 +376,12 @@ def create_dispatcher(
         dispatcher.register(cmd)
         help_commands.append(cmd)
 
+    if name_registry is not None:
+        from .commands.name_command import NameCommand
+        name_cmd = NameCommand(name_registry, bot_registry)
+        dispatcher.register(name_cmd)
+        help_commands.append(name_cmd)
+
     admin_numbers = dispatcher.admin_numbers = config.admin_numbers
     metrics_cmd = MetricsCommand(admin_numbers=admin_numbers)
     cache_cmd = CacheCommand(admin_numbers=admin_numbers)
@@ -1110,6 +1116,7 @@ def build_app(config: Config):
         bot_tools=bot_tools,
         mcp_manager=mcp_manager,
         bot_registry=bot_registry,
+        name_registry=name_registry,
     )
     asyncio.run_coroutine_threadsafe(prediction_resolver.run_forever(), loop)
     logger.info("Prediction resolver scheduled")

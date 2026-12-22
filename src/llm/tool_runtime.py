@@ -175,6 +175,7 @@ _DURABLE_MUTATIONS = frozenset({
     "bot__watch",
     "bot__alert",
     "bot__tip",
+    "bot__name",
     "bot__predict",
     "bot__resolve",
     "bot__admin",
