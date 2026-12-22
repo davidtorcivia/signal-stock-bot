@@ -228,13 +228,19 @@ class YahooFinanceProvider(BaseProvider):
         if not info or 'shortName' not in info:
             raise SymbolNotFoundError(f"No fundamental data for {symbol}")
         
+        # Yahoo sends this one as a percentage (0.39 is 0.39%); Fundamentals
+        # holds a fraction, which is what Alpha Vantage sends.
+        dividend_yield = info.get('dividendYield')
+        if dividend_yield is not None:
+            dividend_yield /= 100
+        
         return Fundamentals(
             symbol=symbol.upper(),
             name=info.get('shortName', symbol),
             pe_ratio=info.get('trailingPE'),
             eps=info.get('trailingEps'),
             market_cap=info.get('marketCap'),
-            dividend_yield=info.get('dividendYield'),
+            dividend_yield=dividend_yield,
             fifty_two_week_high=info.get('fiftyTwoWeekHigh'),
             fifty_two_week_low=info.get('fiftyTwoWeekLow'),
             sector=info.get('sector'),

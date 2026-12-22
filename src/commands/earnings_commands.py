@@ -205,7 +205,8 @@ class DividendCommand(BaseCommand):
             ]
             
             if div_yield:
-                lines.append(f"Yield: {div_yield*100:.2f}%")
+                # Already a percentage, unlike payoutRatio below
+                lines.append(f"Yield: {div_yield:.2f}%")
             
             if div_rate:
                 lines.append(f"Annual Rate: ${div_rate:.2f}")
