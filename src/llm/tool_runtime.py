@@ -58,6 +58,8 @@ class ToolCallLedger:
 
     by_call_id: dict[str, tuple[str, str]] = field(default_factory=dict)
     by_fingerprint: dict[str, str] = field(default_factory=dict)
+    # Fingerprints whose result goes stale once a mutation succeeds.
+    state_reads: set[str] = field(default_factory=set)
 
     def lookup(
         self, *, call_id: str, name: str, arguments: Any,
@@ -79,9 +81,20 @@ class ToolCallLedger:
         self, *, call_id: str, name: str, arguments: Any, content: str,
     ) -> None:
         fingerprint = tool_call_fingerprint(name, arguments)
-        self.by_fingerprint[fingerprint] = content
         if call_id:
             self.by_call_id[call_id] = (fingerprint, content)
+        # A failed call may work on an identical retry, so it isn't reused.
+        if not tool_result_ok(content):
+            return
+        if is_durable_mutation(name, arguments):
+            # mcp__invoke counts as a mutation but can't touch bot state.
+            if name != "mcp__invoke":
+                for stale in self.state_reads:
+                    self.by_fingerprint.pop(stale, None)
+                self.state_reads.clear()
+        elif name in _STATE_READS:
+            self.state_reads.add(fingerprint)
+        self.by_fingerprint[fingerprint] = content
 
 
 # Parallelism is opt-in.  Unknown tools, generic MCP invocation, and anything
@@ -129,6 +142,18 @@ _READ_ONLY_TOOLS = frozenset({
     "bot__skew",
     "bot__flow",
     "bot__rvol",
+})
+
+# Reads of the bot's own state, which its mutations can change mid-request.
+_STATE_READS = frozenset({
+    "recall",
+    "portfolio_status",
+    "portfolio_journal_read",
+    "bot__portfolio",
+    "bot__pnl",
+    "bot__trades",
+    "bot__predictions",
+    "bot__leaderboard",
 })
 
 _DURABLE_MUTATIONS = frozenset({

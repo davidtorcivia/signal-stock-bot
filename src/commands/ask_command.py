@@ -1237,6 +1237,8 @@ class AskCommand(BaseCommand):
                 ),
             )
 
+        status_images: list = []
+
         async def execute_call(
             call: dict, ledger: ToolCallLedger,
         ) -> ToolExecution:
@@ -1254,6 +1256,12 @@ class AskCommand(BaseCommand):
                     name, "ERROR: tool returned no result", ok=False,
                 ),
             }
+            if name == "portfolio_status" and local_attachments:
+                # Status re-read after a trade: only the latest card goes out.
+                attachments[:] = [
+                    a for a in attachments if a not in status_images
+                ]
+                status_images[:] = local_attachments
             return ToolExecution(
                 message=message,
                 attachments=local_attachments,

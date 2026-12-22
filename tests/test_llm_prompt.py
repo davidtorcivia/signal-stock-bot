@@ -8,6 +8,8 @@ Covers:
 """
 
 import asyncio
+import itertools
+import json
 import re
 import time
 from datetime import datetime, timezone
@@ -929,3 +931,94 @@ async def test_latest_turn_timestamp_returns_max(history):
     # Most recent turn is ~60s old, so timestamp should be near now-60.
     assert ts is not None
     assert time.time() - ts == pytest.approx(60, abs=5)
+
+
+# ---------- whole asks against a scripted model -------------------------------
+
+class _ScriptedLLM(_CapturingLLM):
+    """Plays back a list of messages; an exception in the list is raised."""
+
+    def __init__(self, *script):
+        super().__init__()
+        self.script = list(script)
+
+    async def chat_messages(self, messages, tools=None, **kwargs):
+        await super().chat_messages(messages, tools, **kwargs)
+        step = self.script.pop(0)
+        if isinstance(step, Exception):
+            raise step
+        return step
+
+
+def _says(text):
+    return {"role": "assistant", "content": text}
+
+
+_call_ids = itertools.count(1)
+
+
+def _calls(name, **arguments):
+    return {
+        "role": "assistant", "content": "",
+        "tool_calls": [{
+            "id": f"call-{next(_call_ids)}", "type": "function",
+            "function": {"name": name, "arguments": json.dumps(arguments)},
+        }],
+    }
+
+
+class _FakeExecutor:
+    def __init__(self):
+        self.cash = 10_000.0
+        self.buys = 0
+
+    async def status(self, ctx_key, label_hint=None):
+        return self.cash
+
+    async def execute_buy(self, ctx_key, *, ticker, dollars, **_kwargs):
+        self.buys += 1
+        self.cash -= dollars
+        return {
+            "ok": True, "qty_after": 5.0, "price": 200.0, "proceeds": dollars,
+            "avg_cost_after": 200.0, "cash_after": self.cash,
+        }
+
+
+@pytest.fixture
+def portfolio_cards(monkeypatch):
+    """Render a status as its cash figure instead of a real dashboard."""
+    monkeypatch.setattr(
+        "src.commands.ask_command.render_portfolio_image",
+        lambda cash, bot_name: f"card:{cash:.0f}",
+    )
+    monkeypatch.setattr(
+        "src.commands.ask_command.render_status",
+        lambda cash, bot_name: f"cash={cash:.0f}",
+    )
+
+
+def _ask_ctx(question, **kwargs):
+    kwargs.setdefault("bot", Bot(id=1, slug="sigil", display_name="Sigil"))
+    kwargs.setdefault("group_id", "group-1")
+    return CommandContext(
+        sender="+15551234123", raw_message=f"!ask {question}",
+        command="ask", args=question.split(), **kwargs,
+    )
+
+
+@pytest.mark.asyncio
+async def test_status_after_a_trade_is_fresh_and_only_its_card_is_sent(
+    portfolio_cards,
+):
+    llm = _ScriptedLLM(
+        _calls("portfolio_status"),
+        _calls("portfolio_buy", ticker="AAPL", dollars=1000, reason="cheap"),
+        _calls("portfolio_status"),
+        _says("bought some"),
+    )
+    ask = AskCommand(llm, _NoopHistory(), portfolio_executor=_FakeExecutor())
+
+    result = await ask.execute(_ask_ctx("buy $1000 of AAPL"))
+
+    assert "cash=9000" in llm.calls[-1][-1]["content"]
+    assert result.attachments == ["card:9000"]
