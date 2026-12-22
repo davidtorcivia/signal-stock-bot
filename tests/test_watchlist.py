@@ -6,6 +6,8 @@ import pytest
 import tempfile
 import os
 
+from src.commands.base import CommandContext
+from src.commands.watchlist_commands import WatchCommand
 from src.database import WatchlistDB, hash_phone
 
 
@@ -148,3 +150,46 @@ class TestWatchlistDB:
         
         assert await db.get_watchlist(user1) == ["AAPL"]
         assert await db.get_watchlist(user2) == ["MSFT"]
+
+
+class TestWatchCommand:
+    """What people type after !watch."""
+
+    @pytest.fixture
+    def watch(self, tmp_path, mock_provider_manager):
+        """Run `!watch <text>`; returns (reply, watchlist afterwards)."""
+        mock_provider_manager.get_quotes.return_value = {}
+        db = WatchlistDB(str(tmp_path / "watch.db"))
+        sender = "+15551234567"
+
+        async def run(text):
+            result = await WatchCommand(mock_provider_manager, db).execute(CommandContext(
+                sender=sender, group_id=None, raw_message=f"!watch {text}",
+                command="watch", args=text.split(),
+            ))
+            return result.text, sorted(await db.get_watchlist(hash_phone(sender)))
+
+        return run
+
+    @pytest.mark.asyncio
+    async def test_list_shows_the_list_instead_of_adding_a_ticker(self, watch):
+        await watch("add AAPL")
+        for word in ("list", "show", "view"):
+            text, symbols = await watch(word)
+            assert "Your Watchlist" in text
+            assert symbols == ["AAPL"]
+
+    @pytest.mark.asyncio
+    async def test_delete_takes_several_symbols_and_reports_the_missing(self, watch):
+        await watch("add AAPL MSFT TSLA")
+        text, symbols = await watch("delete AAPL MSFT NVDA")
+        assert symbols == ["TSLA"]
+        assert "Removed AAPL, MSFT" in text
+        assert "NVDA not in your watchlist" in text
+
+    @pytest.mark.asyncio
+    async def test_remove_understands_the_names_add_does(self, watch):
+        await watch("add bitcoin TSLA")
+        text, symbols = await watch("remove bitcoin")
+        assert "Removed BTC-USD" in text
+        assert symbols == ["TSLA"]
