@@ -237,6 +237,20 @@ def resolve_alias(query: str) -> Optional[str]:
     return SYMBOL_ALIASES.get(query_lower)
 
 
+def join_names(words: list[str]) -> list[str]:
+    """Rejoin known names that were split on spaces: 10 year, bank of america."""
+    out = []
+    i = 0
+    while i < len(words):
+        for size in (3, 2, 1):
+            phrase = " ".join(words[i:i + size])
+            if size == 1 or resolve_alias(phrase):
+                break
+        out.append(phrase)
+        i += size
+    return out
+
+
 def resolve_offline(query: str) -> Optional[Tuple[str, Optional[str]]]:
     """
     Resolve without the network: literal upper-case tickers and known names.

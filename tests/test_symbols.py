@@ -3,9 +3,16 @@
 import pytest
 import yfinance
 
-from src.commands.stock_commands import validate_symbol
+from src.commands.base import CommandContext
+from src.commands.stock_commands import (
+    FundamentalsCommand,
+    PriceCommand,
+    QuoteCommand,
+    validate_symbol,
+)
+from src.providers import SymbolNotFoundError
 from src.utils import symbols
-from src.utils.symbols import resolve_symbol
+from src.utils.symbols import join_names, resolve_symbol
 
 
 @pytest.fixture(autouse=True)
@@ -92,3 +99,37 @@ async def test_names_that_moved_ticker():
     assert (await resolve_symbol("square"))[0] == "XYZ"
     assert (await resolve_symbol("2y"))[0] != "^IRX"  # the 13-week bill
     assert (await resolve_symbol("twitter"))[0] != "X"
+
+
+def _ctx(command, text):
+    return CommandContext(
+        sender="+15550001111", group_id=None, raw_message=f"!{command} {text}",
+        command=command, args=text.split(),
+    )
+
+
+def test_join_names_rejoins_only_names_it_knows():
+    assert join_names("10 year treasury AAPL bank of america".split()) == [
+        "10 year", "treasury", "AAPL", "bank of america",
+    ]
+    assert join_names(["AAPL", "MSFT"]) == ["AAPL", "MSFT"]
+    assert join_names([]) == []
+
+
+@pytest.mark.asyncio
+async def test_multi_word_names_work_in_price_quote_and_info(
+    mock_provider_manager, sample_quote,
+):
+    pm = mock_provider_manager
+    pm.get_quote.return_value = sample_quote
+    pm.get_fundamentals.side_effect = SymbolNotFoundError("n/a")
+    await PriceCommand(pm).execute(_ctx("price", "10 year treasury"))
+    pm.get_quote.assert_awaited_with("^TNX")
+    await PriceCommand(pm).execute(_ctx("price", "bank of america"))
+    pm.get_quote.assert_awaited_with("BAC")
+    await QuoteCommand(pm).execute(_ctx("quote", "wells fargo"))
+    pm.get_quote.assert_awaited_with("WFC")
+    await FundamentalsCommand(pm).execute(_ctx("info", "home depot"))
+    pm.get_fundamentals.assert_awaited_with("HD")
+    await FundamentalsCommand(pm).execute(_ctx("info", "aapl"))
+    pm.get_fundamentals.assert_awaited_with("AAPL")

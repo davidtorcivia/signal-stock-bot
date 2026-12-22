@@ -2,6 +2,7 @@
 Stock-related command implementations.
 """
 
+import asyncio
 import logging
 import re
 from datetime import datetime
@@ -169,13 +170,13 @@ class PriceCommand(BaseCommand):
             )
         
         # Import symbol resolver
-        from ..utils import resolve_symbol
+        from ..utils import join_names, resolve_symbol
         
         # Resolve and validate symbols
         symbols = []
         resolved_names = {}  # Track what was resolved
-        for s in ctx.args[:10]:  # Limit to 10
-            resolved, name = await resolve_symbol(s)
+        words = join_names(ctx.args)[:10]  # Limit to 10
+        for resolved, name in await asyncio.gather(*map(resolve_symbol, words)):
             valid, result = validate_symbol(resolved)
             if valid and result not in symbols:
                 symbols.append(result)
@@ -254,8 +255,8 @@ class QuoteCommand(BaseCommand):
             return CommandResult.error(f"Usage: {self.usage}")
         
         # Resolve symbol (e.g., "apple" → "AAPL")
-        from ..utils import resolve_symbol
-        symbol, resolved_name = await resolve_symbol(ctx.args[0])
+        from ..utils import join_names, resolve_symbol
+        symbol, resolved_name = await resolve_symbol(join_names(ctx.args)[0])
         
         try:
             quote = await self.providers.get_quote(symbol)
@@ -317,7 +318,8 @@ class FundamentalsCommand(BaseCommand):
         if not ctx.args:
             return CommandResult.error(f"Usage: {self.usage}")
         
-        symbol = ctx.args[0].upper()
+        from ..utils import join_names, resolve_symbol
+        symbol, _ = await resolve_symbol(join_names(ctx.args)[0])
         
         try:
             fund = await self.providers.get_fundamentals(symbol)
