@@ -12,11 +12,17 @@ import time
 
 import pytest
 
+from src.bots.models import Bot
+from src.commands.ask_command import AskCommand
+from src.commands.base import CommandContext
 from src.commands.predict_command import (
     PREDICT_FOR_TOOL,
     PREDICT_SELF_TOOL,
     PREDICT_UPDATE_TOOL,
+    LeaderboardCommand,
+    PredictionsCommand,
     _deadline_is_future_day,
+    _format_deadline,
     _has_explicit_future_year,
     _parse_deadline,
     extract_prediction,
@@ -47,6 +53,38 @@ async def test_extract_prediction_stock_shape_parses_without_llm():
     assert parsed["direction"] == "above"
     assert parsed["threshold"] == 250.0
     assert parsed["deadline_utc"] > time.time()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("typed, symbol", [
+    ("BTC", "BTC-USD"), ("$btc", "BTC-USD"), ("VIX", "^VIX"),
+    ("gold", "GC=F"), ("GOLD", "GOLD"), ("Apple", "AAPL"), ("pltr", "PLTR"),
+])
+async def test_extract_prediction_stores_the_symbol_it_will_be_judged_on(typed, symbol):
+    parsed, err = await extract_prediction(
+        f"{typed} above 50 by 2099-12-31", llm_client=None,
+    )
+    assert err is None
+    assert parsed["ticker"] == symbol
+
+
+@pytest.mark.asyncio
+async def test_extract_prediction_resolves_the_ticker_the_model_returns():
+    class _LLM:
+        def status(self):
+            return {"ready": True}
+
+        async def chat_messages(self, **kwargs):
+            return {"content": (
+                '{"claim": "bitcoin tops 100k", "deadline": "2099-12-31T21:00:00Z",'
+                ' "ticker": "BTC", "threshold": 100000, "direction": "above"}'
+            )}
+
+    parsed, err = await extract_prediction(
+        "bitcoin tops 100k by 2099-12-31", llm_client=_LLM(),
+    )
+    assert err is None
+    assert parsed["ticker"] == "BTC-USD"
 
 
 @pytest.mark.asyncio
@@ -407,6 +445,48 @@ def test_parse_deadline_does_not_jump_to_next_year_for_today():
     )
 
 
+@pytest.mark.parametrize("said_at, text, due", [
+    # Evenings in ET are already the next day in UTC.
+    ("2026-12-17 20:30", "Friday", "2026-12-18 16:15"),
+    ("2026-12-17 20:30", "EOW", "2026-12-18 16:15"),
+    ("2026-12-17 20:30", "tomorrow", "2026-12-18 16:15"),
+    ("2026-12-31 08:00", "EOM", "2026-12-31 16:15"),
+    ("2026-12-30 20:00", "EOY", "2026-12-31 16:15"),
+    ("2026-07-02 21:00", "Friday", "2026-07-03 16:15"),
+    # No time given: the close, not the time of day it was said.
+    ("2026-12-14 10:00", "tomorrow", "2026-12-15 16:15"),
+    ("2026-12-14 10:00", "in 2 days", "2026-12-16 16:15"),
+    ("2026-12-14 10:00", "December 31", "2026-12-31 16:15"),
+    ("2026-12-14 10:00", "June 1", "2027-06-01 16:15"),
+    ("2026-12-14 10:00", "December 14", "2026-12-14 16:15"),
+    # A stated time is kept, and is ET unless it says otherwise.
+    ("2026-12-14 10:00", "tomorrow at 3pm", "2026-12-15 15:00"),
+    ("2026-12-14 10:00", "noon tomorrow", "2026-12-15 12:00"),
+    ("2026-12-14 10:00", "in 36 hours", "2026-12-15 22:00"),
+    ("2026-12-14 10:00", "in 90 minutes", "2026-12-14 11:30"),
+    ("2026-12-14 10:00", "2026-12-30T21:00:00Z", "2026-12-30 16:00"),
+    ("2026-12-14 10:00", "2026-12-25 15:00 UTC", "2026-12-25 10:00"),
+    # Midnight UTC is how a model writes a bare date.
+    ("2026-12-14 10:00", "2026-12-25T00:00:00Z", "2026-12-25 16:15"),
+    ("2026-12-14 10:00", "2026-12-25T00:00:00+00:00", "2026-12-25 16:15"),
+])
+def test_parse_deadline_uses_the_eastern_calendar(monkeypatch, said_at, text, due):
+    from zoneinfo import ZoneInfo
+    et = ZoneInfo("America/New_York")
+    now = dt.datetime.fromisoformat(said_at).replace(tzinfo=et)
+    monkeypatch.setattr(
+        "src.commands.predict_command._utc_now", lambda: now.astimezone(dt.timezone.utc),
+    )
+    got = dt.datetime.fromtimestamp(_parse_deadline(text), tz=et)
+    assert got.strftime("%Y-%m-%d %H:%M") == due
+
+
+def test_a_deadline_late_in_the_evening_shows_its_own_date():
+    from zoneinfo import ZoneInfo
+    nine_pm = dt.datetime(2026, 12, 18, 21, tzinfo=ZoneInfo("America/New_York"))
+    assert _format_deadline(nine_pm.timestamp()) == "2026-12-18"
+
+
 def test_parse_deadline_keeps_explicit_year():
     """If user explicitly says a future year, the correction must NOT
     undo it. 'April 29 2027' stays 2027."""
@@ -741,3 +821,260 @@ async def test_bot_and_human_predictions_are_separate_rows(store):
     hashes = {r["user_hash"] for r in rows}
     assert bot_hash in hashes
     assert human_hash in hashes
+
+
+# ---------- !predictions @user -----------------------------------------------
+
+@pytest.mark.asyncio
+async def test_predictions_shows_the_person_you_name(store, tmp_path):
+    from src.users import NameRegistry
+    dave, tay, new = "+15550001111", "+15550002222", "+15550004137"
+    names = NameRegistry(str(tmp_path / "names.db"))
+    await names.set_name("Dave", phone=dave)
+
+    async def make(user_hash, label, claim, group="g1"):
+        await store.create(
+            user_hash=user_hash, user_label=label, group_id=group,
+            context_key=f"group:{group}", claim=claim,
+            deadline_utc=time.time() + 86400 * 5,
+        )
+
+    await make(hash_phone(dave), "...1111", "dave here")
+    await make(hash_phone(dave), "...1111", "dave elsewhere", group="g2")
+    await make(hash_phone(tay), "Tay", "tay here")
+    await make(hash_phone(new), "...4137", "nameless here")
+    await make(hash_phone(f"{BOT_SENDER}:1"), "Sigil", "bot here")
+
+    async def ask(text):
+        return await PredictionsCommand(store, name_registry=names).execute(CommandContext(
+            sender=tay, group_id="g1", raw_message=f"!predictions {text}",
+            command="predictions", args=text.split(),
+        ))
+
+    for typed in ("@Dave", "dave", "[@mention: Dave]"):
+        text = (await ask(typed)).text
+        assert "Dave's open predictions" in text
+        assert "dave here" in text
+        assert "tay here" not in text and "elsewhere" not in text
+    assert "nameless here" in (await ask("...4137")).text
+    assert "bot here" in (await ask("@Sigil")).text
+    for typed in ("me", "@Tay"):
+        text = (await ask(typed)).text
+        assert "Your open predictions" in text and "tay here" in text
+        assert "dave here" not in text
+
+    unknown = await ask("@Zed")
+    assert not unknown.success
+    assert "Zed" in unknown.text and "Dave" in unknown.text
+
+
+@pytest.mark.asyncio
+async def test_bot_can_fix_its_own_prediction_only_in_the_chat_it_was_made(tmp_path):
+    store = PredictionStore(db_path=str(tmp_path / "p.db"))
+    ask = AskCommand(llm=None, history=object(), prediction_store=store)
+
+    def ctx(group_id):
+        return CommandContext(
+            sender="+15551234123", group_id=group_id, raw_message="",
+            command="ask", args=[],
+            bot=Bot(id=1, slug="sigil", display_name="Sigil"),
+        )
+
+    await ask._handle_predict_self_tool(
+        {"claim": "SPY below $700 by 2099-12-31"}, ctx("g1"),
+    )
+    fix = {"id": 1, "claim": "SPY below $710 by 2099-12-31"}
+
+    assert "different chat member" in await ask._handle_predict_update_tool(fix, ctx("g2"))
+    assert (await store.get(1)).threshold == 700
+    assert (await ask._handle_predict_update_tool(fix, ctx("g1"))).startswith("Updated")
+    assert (await store.get(1)).threshold == 710
+
+
+@pytest.mark.asyncio
+async def test_update_tool_still_refuses_another_members_prediction(tmp_path):
+    store = PredictionStore(db_path=str(tmp_path / "p.db"))
+    ask = AskCommand(llm=None, history=object(), prediction_store=store)
+    ctx = CommandContext(
+        sender="+15551234123", group_id="g1", raw_message="", command="ask",
+        args=[], bot=Bot(id=1, slug="sigil", display_name="Sigil"),
+    )
+    await store.create(
+        user_hash=hash_phone("+19998887777"), user_label="Dave", group_id="g1",
+        context_key=ctx.context_key(), claim="x", deadline_utc=time.time() + 9e6,
+    )
+    reply = await ask._handle_predict_update_tool(
+        {"id": 1, "claim": "SPY below $710 by 2099-12-31"}, ctx,
+    )
+    assert "different chat member" in reply
+
+
+# ---------- !predictions for the whole chat, and the ranking -----------------
+
+async def _predict(store, who, claim="x", *, days=5, verdict=None, group="g1"):
+    pred_id = await store.create(
+        user_hash=hash_phone(who), user_label=who, group_id=group,
+        context_key=f"group:{group}", claim=claim,
+        deadline_utc=time.time() + 86400 * days,
+    )
+    if verdict:
+        await store.force_set_verdict(pred_id, verdict=verdict)
+    return pred_id
+
+
+async def _run(cls, store, text="", *, sender="Tay", command=None, names=None):
+    return (await cls(store, name_registry=names).execute(CommandContext(
+        sender=sender, group_id="g1", raw_message="", args=text.split(),
+        command=command or cls.name,
+    ))).text
+
+
+async def test_predictions_alone_lists_the_whole_chat_soonest_first(store):
+    empty = await _run(PredictionsCommand, store)
+    assert "(none)" in empty and "!predict" in empty
+
+    later = await _predict(store, "Dave", "dave later", days=9)
+    sooner = await _predict(store, "Tay", "tay sooner", days=2)
+    await _predict(store, "Dave", "already settled", verdict="right")
+    await _predict(store, "Dave", "another chat", group="g2")
+    lines = (await _run(PredictionsCommand, store)).splitlines()
+    assert lines[1].startswith(f"  #{sooner} Tay: tay sooner (2d, due ")
+    assert lines[2].startswith(f"  #{later} Dave: dave later (9d, due ")
+    assert len(lines) == 3
+
+    assert "dave" not in await _run(PredictionsCommand, store, command="mybets")
+
+    for _ in range(20):
+        await _predict(store, "Dave", days=20)
+    lines = (await _run(PredictionsCommand, store)).splitlines()
+    assert len(lines) == 22 and "2 due later" in lines[-1]
+
+
+async def test_naming_someone_also_shows_their_record(store):
+    for verdict in ("right", "right", "wrong", "unclear"):
+        await _predict(store, "Dave", verdict=verdict)
+    assert "Dave's open predictions (2/3 right so far): (none)" in (
+        await _run(PredictionsCommand, store, "Dave"))
+    await _predict(store, "Dave", "still open")
+    text = await _run(PredictionsCommand, store, "me", sender="Dave")
+    assert "Your open predictions (2/3 right so far):" in text and "still open" in text
+    assert "(none)" in await _run(PredictionsCommand, store, "me")
+
+
+async def test_one_lucky_guess_does_not_top_the_leaderboard(store):
+    records = {
+        "Never": (0, 1), "Lucky": (1, 0), "Coin": (5, 5), "Good": (9, 1), "Rare": (1, 4),
+    }
+    for who, (right, wrong) in records.items():
+        for verdict in ["right"] * right + ["wrong"] * wrong:
+            await _predict(store, who, verdict=verdict)
+    # Nobody waiting on a first result takes a scored person's place
+    for n in range(20):
+        await _predict(store, f"New{n}")
+
+    rows = await store.leaderboard("group:g1", limit=5)
+    assert [r["label"] for r in rows] == ["Good", "Coin", "Lucky", "Rare", "Never"]
+
+    text = await _run(LeaderboardCommand, store)
+    assert "1/1 (100%)" in text  # the real percentage
+    assert "Longer records count for more" in text
+    assert "20 still pending" in text
+
+
+# ---------- one person, several accounts; one name, several people -----------
+
+async def test_linked_accounts_share_one_record(tmp_path):
+    """Predictions made before Signal switched us to UUIDs sit on an old hash"""
+    from src.users import NameRegistry
+    names = NameRegistry(str(tmp_path / "names.db"))
+    store = PredictionStore(str(tmp_path / "p.db"), name_registry=names)
+    old, new = "+15550001111", "0b6cf2f2-uuid"
+    await _predict(store, old, verdict="right")
+    await _predict(store, old, "old call")
+    await _predict(store, new, verdict="wrong")
+    await _predict(store, new, "new call")
+    await _predict(store, "Dave", verdict="right")
+    for account in (old, new):
+        await names.set_name("Tay", phone=account)
+
+    [_, tay] = await store.leaderboard("group:g1")
+    assert (tay["right"], tay["wrong"], tay["pending"]) == (1, 1, 2)
+    for account in (old, new):
+        record = await store.user_record(hash_phone(account), "group:g1")
+        assert (record["right"], record["wrong"]) == (1, 1)
+        for text in ("me", "Tay"):
+            shown = await _run(PredictionsCommand, store, text, sender=account, names=names)
+            assert "Your open predictions (1/2 right so far)" in shown
+            assert "old call" in shown and "new call" in shown
+
+
+async def test_a_reused_name_shows_only_the_person_who_has_it_now(store, tmp_path):
+    from src.users import NameRegistry
+    names = NameRegistry(str(tmp_path / "names.db"))
+    first, second = "+15550001111", "+15550002222"
+    await store.create(
+        user_hash=hash_phone(first), user_label="Dave", group_id="g1",
+        context_key="group:g1", claim="made as Dave", deadline_utc=time.time() + 86400 * 5,
+    )
+    await names.set_name("David", phone=first)
+    # The old name works until someone else takes it
+    shown = await _run(PredictionsCommand, store, "Dave", names=names)
+    assert "David's open predictions" in shown and "made as Dave" in shown
+
+    await names.set_name("Dave", phone=second)
+    shown = await _run(PredictionsCommand, store, "Dave", names=names)
+    assert "No predictions here from Dave" in shown and "made as Dave" not in shown
+    await _predict(store, second, "by the new Dave")
+    shown = await _run(PredictionsCommand, store, "Dave", sender=second, names=names)
+    assert "by the new Dave" in shown and "made as Dave" not in shown
+
+
+async def test_two_accounts_are_one_voter(tmp_path):
+    from src.users import NameRegistry
+    names = NameRegistry(str(tmp_path / "names.db"))
+    store = PredictionStore(str(tmp_path / "p.db"), name_registry=names)
+    pred_id = await _predict(store, "dave-1")
+    for account in ("dave-1", "dave-2"):
+        await names.set_name("Dave", phone=account)
+    for account in ("tay-1", "tay-2"):
+        await names.set_name("Tay", phone=account)
+
+    async def vote(who, verdict="right"):
+        return await store.vote_to_resolve(
+            pred_id, voter_user_hash=hash_phone(who), verdict=verdict,
+        )
+
+    assert (await vote("dave-2"))["status"] == "self_vote"
+    assert (await vote("tay-1"))["status"] == "voted"
+    assert (await vote("tay-2"))["status"] == "voted"
+    assert (await vote("someone else"))["status"] == "resolved"
+
+
+async def test_predict_this_is_a_stock_only_in_a_stock_claim():
+    """"!predict this winter ..." after "!price AAPL" logged "AAPL winter ..."."""
+    from types import SimpleNamespace
+    from src.commands.base import BaseCommand, CommandResult
+    from src.commands.dispatcher import CommandDispatcher
+
+    class Predict(BaseCommand):
+        name, description, usage = "predict", "", ""
+
+        async def execute(self, ctx):
+            return CommandResult.ok(" ".join(ctx.args))
+
+    class Remembered:
+        async def get_context(self, user_hash):
+            return SimpleNamespace(last_symbol="AAPL")
+
+        async def update_context(self, *args, **kwargs):
+            pass
+
+    dispatcher = CommandDispatcher(context_manager=Remembered())
+    dispatcher.register(Predict())
+    for typed, logged in {
+        "this winter is the warmest ever by March 1": "this winter is the warmest ever by March 1",
+        "it snows by Friday": "it snows by Friday",
+        "it closes above 300 by Friday": "AAPL closes above 300 by Friday",
+    }.items():
+        result = await dispatcher.dispatch(sender="u", message=f"!predict {typed}", group_id="g")
+        assert result.text == logged

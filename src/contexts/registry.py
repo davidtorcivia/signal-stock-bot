@@ -2,12 +2,12 @@
 SQLite-backed ContextPolicy store.
 
 Two "default" rows seed on init:
-  * default:group — fallback for any group not explicitly registered
+  * default:group — copied to each group when it registers
   * default:dm    — fallback for any DM not explicitly registered
 
 Resolution: explicit row wins, otherwise the matching default. Groups the bot
-has never seen are auto-registered as empty stub rows on first sight (so the
-admin can edit them from the UI).
+has never seen are auto-registered on first sight with the settings in
+default:group (so the admin can edit them from the UI).
 """
 
 import asyncio
@@ -248,7 +248,7 @@ class ContextRegistry:
         """
         Return the policy that applies to this incoming message.
 
-        For groups, a stub row is auto-created on first sight so the admin
+        For groups, a row is auto-created on first sight so the admin
         can edit it from the UI. For DMs, explicit rows are required —
         otherwise the DM default is returned (never auto-created).
         """
@@ -276,10 +276,32 @@ class ContextRegistry:
         return PERMISSIVE
 
     async def _auto_register_group(self, group_id: str) -> None:
-        """Insert a blank stub for a group we've never seen."""
+        """Register a group we've never seen, with the group default's
+        current settings.
+
+        Transcript logging is not copied: recording a chat has to be chosen
+        for that chat.
+        """
         now = time.time()
+        copied = (
+            "command_mode, commands, mcp_mode, mcp_servers, system_prompt, "
+            "llm_intent, reactor_enabled, reactor_prompt, natural_response, "
+            "deep_think_enabled, memory_enabled, memory_writes_enabled, "
+            "reactor_memory_writes, default_bot_id, history_turns_override, "
+            "bot_prompts"
+        )
         try:
             async with aiosqlite.connect(self.db_path) as db:
+                # An untouched default is skipped: ones seeded by old versions
+                # allow every MCP server, which nobody chose.
+                await db.execute(
+                    f"""INSERT OR IGNORE INTO contexts
+                        (kind, key, label, first_seen, updated_at, {copied})
+                        SELECT 'group', ?, '', ?, ?, {copied}
+                        FROM contexts WHERE key = ? AND updated_at > first_seen""",
+                    (group_id, now, now, DEFAULT_GROUP_KEY),
+                )
+                # Does nothing if the copy went in.
                 await db.execute(
                     """INSERT OR IGNORE INTO contexts
                        (kind, key, label, command_mode, commands, mcp_mode,

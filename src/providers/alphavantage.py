@@ -20,6 +20,7 @@ from .base import (
     HistoricalBar,
     Fundamentals,
     ProviderCapability,
+    ProviderError,
     SymbolNotFoundError,
     RateLimitError,
 )
@@ -136,26 +137,21 @@ class AlphaVantageProvider(BaseProvider):
         period: str = "1mo",
         interval: str = "1d"
     ) -> list[HistoricalBar]:
-        # Map interval to Alpha Vantage function
-        if interval in ('1m', '5m', '15m', '30m', '60m'):
-            function = 'TIME_SERIES_INTRADAY'
-            params = {'interval': interval}
-        else:
-            function = 'TIME_SERIES_DAILY'
-            params = {}
+        # Daily bars only, so the manager asks the next provider for the rest.
+        if interval != '1d':
+            raise ProviderError(f"Alpha Vantage has no {interval} bars")
         
-        # Map period to outputsize
-        compact_periods = {'5d', '1wk', '1mo'}
+        # Map period to outputsize; compact is the last 100 trading days
+        compact_periods = {'5d', '1wk', '1mo', '3mo'}
         outputsize = 'compact' if period in compact_periods else 'full'
         
         data = await self._request({
-            'function': function,
+            'function': 'TIME_SERIES_DAILY',
             'symbol': symbol,
             'outputsize': outputsize,
-            **params,
         })
         
-        # Find the time series key (varies by function)
+        # Find the time series key
         ts_key = None
         for key in data:
             if 'Time Series' in key:

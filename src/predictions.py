@@ -29,6 +29,7 @@ from __future__ import annotations
 import logging
 import time
 from dataclasses import dataclass
+from collections import Counter
 from pathlib import Path
 from typing import Optional
 
@@ -83,9 +84,17 @@ class Prediction:
 
 
 class PredictionStore:
-    def __init__(self, db_path: str):
+    def __init__(self, db_path: str, name_registry=None):
         self.db_path = Path(db_path)
+        self.name_registry = name_registry
         self._initialized = False
+
+    def person(self, user_hash: str) -> str:
+        """One hash for everything someone predicted, whichever account it
+        came from (accounts sharing a name are one person)."""
+        if self.name_registry is None:
+            return user_hash
+        return self.name_registry.canonical_hash(user_hash)
 
     async def _ensure_initialized(self) -> None:
         if self._initialized:
@@ -250,28 +259,14 @@ class PredictionStore:
                 row = await cur.fetchone()
         return self._row_to_pred(row) if row else None
 
-    async def list_for_user(
-        self,
-        user_hash: str,
-        *,
-        context_key: Optional[str] = None,
-        only_pending: bool = True,
-        limit: int = 50,
-    ) -> list[Prediction]:
-        await self._ensure_initialized()
-        clauses = ["user_hash = ?"]
-        params: list = [user_hash]
-        if context_key is not None:
-            clauses.append("context_key = ?")
-            params.append(context_key)
-        if only_pending:
-            clauses.append("status = 'pending'")
-        where = " AND ".join(clauses)
-        async with aiosqlite.connect(self.db_path) as db:
+    async def list_open(self, context_key: str) -> list[Prediction]:
+        """Every pending prediction in one chat, soonest deadline first."""
+        async with db_session(self) as db:
             async with db.execute(
-                f"SELECT {self._COLS} FROM predictions WHERE {where} "
-                f"ORDER BY deadline_utc ASC LIMIT ?",
-                (*params, limit),
+                f"SELECT {self._COLS} FROM predictions "
+                f"WHERE context_key = ? AND status = 'pending' "
+                f"ORDER BY deadline_utc, id",
+                (context_key,),
             ) as cur:
                 rows = await cur.fetchall()
         return [self._row_to_pred(r) for r in rows]
@@ -416,7 +411,7 @@ class PredictionStore:
                         "status": "not_pending",
                         "predictor_label": predictor_label,
                     }
-                if voter_user_hash == predictor_hash and not is_admin:
+                if self.person(voter_user_hash) == self.person(predictor_hash) and not is_admin:
                     await db.rollback()
                     return {
                         "status": "self_vote",
@@ -457,15 +452,16 @@ class PredictionStore:
                     (pred_id, voter_user_hash, verdict, note, time.time()),
                 )
 
-                # Count distinct voters per verdict for THIS prediction.
+                # One vote per person: the latest from any of their accounts.
                 cursor = await db.execute(
-                    """SELECT verdict, COUNT(*) FROM resolution_votes
+                    """SELECT voter_user_hash, verdict FROM resolution_votes
                        WHERE prediction_id = ?
-                       GROUP BY verdict""",
+                       ORDER BY created_at""",
                     (pred_id,),
                 )
-                tally = dict(await cursor.fetchall())
-                agreeing = tally.get(verdict, 0)
+                votes = {self.person(h): v for h, v in await cursor.fetchall()}
+                tally = Counter(votes.values())
+                agreeing = tally[verdict]
 
                 if agreeing >= self.RESOLUTION_VOTE_THRESHOLD:
                     await db.execute(
@@ -584,7 +580,12 @@ class PredictionStore:
     async def leaderboard(
         self, context_key: str, *, limit: int = 20
     ) -> list[dict]:
-        """Per-user accuracy in this chat. Excludes 'unclear' and 'expired'.
+        """Each person's accuracy in this chat, with `hashes` listing the
+        accounts they predicted from. Excludes 'unclear' and 'expired'.
+
+        Ranked as if everyone had two more wrong, so one lucky guess (1/1)
+        lands below 5/10 but above anyone who has never been right. People
+        with nothing judged yet come last.
 
         The `label` field is a *fallback* — the most recent stored label
         for that user. Callers should prefer resolving from the live
@@ -602,24 +603,31 @@ class PredictionStore:
                    FROM predictions p
                    WHERE context_key = ?
                    GROUP BY user_hash
-                   ORDER BY rights * 1.0 / (rights + wrongs + 0.001) DESC,
-                            rights DESC""",
+                   ORDER BY MAX(created_at)""",
                 (context_key,),
             ) as cur:
                 rows = await cur.fetchall()
-        out = []
-        for r in rows:
-            user_hash, label, rights, wrongs, pending = r
-            judged = (rights or 0) + (wrongs or 0)
-            out.append({
-                "user_hash": user_hash,
-                "label": label,
-                "right": rights or 0,
-                "wrong": wrongs or 0,
-                "pending": pending or 0,
-                "accuracy": (rights / judged) if judged else None,
+        people: dict[str, dict] = {}
+        for user_hash, label, rights, wrongs, pending in rows:
+            person = self.person(user_hash)
+            row = people.setdefault(person, {
+                "user_hash": person, "hashes": [],
+                "right": 0, "wrong": 0, "pending": 0,
             })
-        return out[:limit]
+            row["hashes"].append(user_hash)
+            row["label"] = label
+            row["right"] += rights
+            row["wrong"] += wrongs
+            row["pending"] += pending
+        for row in people.values():
+            judged = row["right"] + row["wrong"]
+            row["accuracy"] = row["right"] / judged if judged else None
+        return sorted(people.values(), key=lambda r: (
+            r["accuracy"] is None,
+            -r["right"] / (r["right"] + r["wrong"] + 2),
+            -r["right"],
+            r["wrong"],
+        ))[:limit]
 
     async def total_counts(self) -> dict:
         """Aggregate counts across every context — for the admin dashboard.
@@ -704,15 +712,20 @@ class PredictionStore:
         ]
 
     async def user_record(self, user_hash: str, context_key: str) -> dict:
-        """Single-user record for inline display ("David's record: 7/12, 58%")."""
+        """One person's record for inline display ("David's record: 7/12, 58%")."""
+        accounts = (
+            self.name_registry.same_person(user_hash)
+            if self.name_registry is not None else [user_hash]
+        )
         async with db_session(self) as db:
             async with db.execute(
-                """SELECT
+                f"""SELECT
                        SUM(CASE WHEN verdict='right' THEN 1 ELSE 0 END) AS rights,
                        SUM(CASE WHEN verdict='wrong' THEN 1 ELSE 0 END) AS wrongs
                    FROM predictions
-                   WHERE user_hash = ? AND context_key = ?""",
-                (user_hash, context_key),
+                   WHERE user_hash IN ({",".join("?" * len(accounts))})
+                     AND context_key = ?""",
+                (*accounts, context_key),
             ) as cur:
                 row = await cur.fetchone()
         rights = (row[0] if row else 0) or 0

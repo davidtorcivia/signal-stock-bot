@@ -56,6 +56,10 @@ _DEFAULT_ATTACHMENTS_DIR = "/app/data/signal-cli/attachments"
 # silent coroutine sleep; user-visible latency is unaffected.
 POOL_TAKEOVER_DELAY_SEC = 2.5
 
+# signal-cli can take over a minute on a big attachment or a large group, and
+# usually still delivers.
+SEND_TIMEOUT = aiohttp.ClientTimeout(total=120, sock_connect=10)
+
 
 def sender_id(envelope: dict) -> str:
     """Canonical sender identity for an envelope.
@@ -413,7 +417,7 @@ class SignalHandler:
         url = f"{self.config.api_url}/v2/send"
 
         try:
-            async with session.post(url, json=payload) as resp:
+            async with session.post(url, json=payload, timeout=SEND_TIMEOUT) as resp:
                 if resp.status not in (200, 201):
                     error = await resp.text()
                     # Log payload for debugging (truncate attachments)
@@ -440,6 +444,18 @@ class SignalHandler:
                 except Exception:
                     return None
 
+        except aiohttp.ServerTimeoutError as e:
+            # Never connected, so definitely not sent.
+            logger.error(f"Failed to send response: {e}")
+            raise
+        except asyncio.TimeoutError:
+            # signal-api has the message and may well deliver it. Raising
+            # would make callers send it again: a duplicate DM, an alert
+            # repeated every minute.
+            logger.warning(
+                f"No answer from signal-api within {SEND_TIMEOUT.total:.0f}s; "
+                "message may or may not have been delivered, not retrying"
+            )
         except Exception as e:
             logger.error(f"Failed to send response: {e}")
             raise
@@ -1190,6 +1206,10 @@ class SignalHandler:
             # (single-phone) or silently drops because no handler
             # recognized B's phone as its own (multi-phone).
             quoted_bot = self._lookup_bot_by_phone(quote_author_number)
+            pool = getattr(self.dispatcher, "signal_pool", None)
+            if quoted_bot is None and pool is not None and hasattr(pool, "bot_for_uuid"):
+                # Signal often hides the number; the UUID names the bot too.
+                quoted_bot = pool.bot_for_uuid(quote_author_uuid)
             if quoted_bot is not None:
                 return quoted_bot, True
             # Shared-phone fallback: quote author matches this handler's
@@ -1414,6 +1434,18 @@ class SignalHandler:
             logger.debug(f"Skipping bot-side echo from ...{tail}")
             return
 
+        # Admins are configured by phone number but identified by UUID. The
+        # admin commands all hold this one list, so adding the UUID to its
+        # end (entry 0 receives the 2FA code) is enough for every check.
+        admins = getattr(self.dispatcher, "admin_numbers", None)
+        if (
+            admins and source_uuid
+            and envelope.get("sourceNumber") in admins
+            and source_uuid not in admins
+        ):
+            admins.append(source_uuid)
+            logger.info(f"Recognised admin ...{envelope['sourceNumber'][-4:]} by UUID")
+
         # Idempotency: signal-cli replays buffered messages on websocket
         # reconnect. Without this, a transient disconnect during an
         # `!ask` causes the same prompt to be processed twice — the user
@@ -1452,8 +1484,15 @@ class SignalHandler:
         quote_author = (
             quote.get("authorNumber")
             or quote.get("author")
+            or quote.get("authorUuid")
             or None
         )
+        # The prompt matches quotes to bots by number, so name a bot by its own.
+        pool = getattr(self.dispatcher, "signal_pool", None)
+        if quote_author and hasattr(pool, "bot_for_uuid"):
+            quoted_bot = pool.bot_for_uuid(quote.get("authorUuid") or quote_author)
+            if quoted_bot is not None and quoted_bot.signal_phone:
+                quote_author = quoted_bot.signal_phone
 
         # Resolve the addressed bot before dispatch. The dispatcher
         # uses `_resolve_bot` to pick a default; what mention-routing
@@ -1552,23 +1591,22 @@ class SignalHandler:
         # Pull inbound images when the bot answering this message has
         # vision_enabled. Bound to the resolved bot (not all bots) so
         # vision payload is paid for only when the receiving model can
-        # actually consume it. When no bot is resolved yet — falls back
-        # to the registry's default-for-kind via the dispatcher's
-        # _resolve_bot — we still pre-extract so the dispatcher can use
-        # them once it knows which bot will answer. Cheap: skipped
-        # entirely when the message has no attachments at all.
+        # actually consume it. An unaddressed group message can still go
+        # to any bot the reactor picks, so there one bot with vision is
+        # enough; ask_command checks the answering bot's own flag. Cheap:
+        # skipped entirely when the message has no attachments at all.
         inbound_images: list[dict] = []
-        vision_candidate = addressed_bot
+        vision_candidate = addressed_bot or effective_bot
         if (
-            vision_candidate is None
-            and self.dispatcher is not None
-            and self.dispatcher.bot_registry is not None
+            group_id
+            and addressed_bot is None
+            and effective_bot is not None
+            and not getattr(effective_bot, "vision_enabled", False)
         ):
-            kind = "group" if group_id else "dm"
-            try:
-                vision_candidate = self.dispatcher.bot_registry.default_for_kind_sync(kind)
-            except Exception as e:
-                logger.debug(f"vision: default bot lookup failed: {e}")
+            vision_candidate = next((
+                b for b in self.dispatcher.bot_registry.list_sync()
+                if b.enabled and b.vision_enabled
+            ), None)
         if (
             vision_candidate is not None
             and getattr(vision_candidate, "vision_enabled", False)
@@ -1697,7 +1735,7 @@ class SignalHandler:
                 if group_id:
                     try:
                         logger.info(f"Attempting fallback DM to {sender[-4:]}")
-                        await self.send_message(
+                        await response_handler.send_message(
                             recipient=sender,
                             message=f"{result.text}\n\n(Replied privately due to group send error)",
                             group_id=None,
@@ -1706,6 +1744,9 @@ class SignalHandler:
                         )
                     except Exception as fallback_e:
                         logger.error(f"Fallback DM failed: {fallback_e}")
+
+        if (group_id, message_ts) in getattr(self.dispatcher, "media_taken", ()):
+            return  # a movie/TV request, already in hand
 
         # Multi-bot fan-out: when ONE message explicitly addresses more
         # than one bot ("@Sigil @Artaud thoughts?"), the block above
@@ -1819,6 +1860,7 @@ class SignalHandler:
                 quote_timestamp=quote_timestamp,
                 message_timestamp=message_timestamp,
                 persist_user_turn=False,
+                routed_from_chat=True,
                 # Media reaches every addressed bot, not just the primary:
                 # "@Sigil @Artaud what do you two make of this?" with a
                 # photo or a voice note should mean both of them saw it.

@@ -26,10 +26,11 @@ T = TypeVar('T')
 class CacheTTL:
     """Cache TTL values by data type."""
     INTRADAY_QUOTE = 60      # 1 minute
-    DAILY_QUOTE = 300        # 5 minutes
+    DAILY_QUOTE = 60         # 1 minute; paper trades fill at these prices
     FUNDAMENTALS = 3600      # 1 hour
     CHART = 300              # 5 minutes
-    HISTORICAL = 86400       # 24 hours
+    HISTORICAL = 600         # 10 minutes; the last daily bar is today's
+    INTRADAY_BARS = 60       # 1 minute
     NEWS = 600               # 10 minutes
     EARNINGS = 3600          # 1 hour
 

@@ -15,10 +15,12 @@ import datetime as dt
 import time
 from dataclasses import dataclass
 from datetime import datetime
+from types import SimpleNamespace
 from zoneinfo import ZoneInfo
 
 import pytest
 
+from src.commands.base import CommandResult
 from src.paper_portfolio import PortfolioStore
 from src.paper_portfolio_executor import (
     PaperPortfolioExecutor,
@@ -252,6 +254,28 @@ def test_is_market_open_at_open_boundary():
     assert is_market_open(open_sharp) is True
 
 
+@pytest.mark.parametrize("now, reason", [
+    (datetime(2026, 11, 26, 11, 0, tzinfo=ET), "market closed (holiday)"),
+    (datetime(2026, 12, 25, 9, 45, tzinfo=ET), "market closed (holiday)"),
+    # 13:00 early close on Christmas Eve
+    (datetime(2026, 12, 24, 12, 59, tzinfo=ET), None),
+    (datetime(2026, 12, 24, 13, 0, tzinfo=ET),
+     "market closed (after 13:00 ET, now 13:00 ET)"),
+    (datetime(2026, 12, 23, 15, 30, tzinfo=ET), None),
+])
+def test_market_closed_on_holidays_and_after_early_close(now, reason):
+    assert market_closed_reason(now) == reason
+    assert is_market_open(now) is (reason is None)
+
+
+def test_calendar_failure_falls_back_to_normal_hours(monkeypatch):
+    def broken(year):
+        raise RuntimeError("calendar broke")
+    monkeypatch.setattr("src.paper_portfolio_executor._market_closes", broken)
+    assert is_market_open(datetime(2026, 4, 29, 15, 59, tzinfo=ET)) is True
+    assert is_market_open(datetime(2026, 4, 29, 16, 0, tzinfo=ET)) is False
+
+
 # ---------- executor: integration with mock provider -------------------------
 
 @dataclass
@@ -307,8 +331,8 @@ class _FrozenDatetime(dt.datetime):
     @classmethod
     def fromtimestamp(cls, ts, tz=None):
         if tz is None:
-            return dt.datetime.fromtimestamp(ts)
-        return dt.datetime.fromtimestamp(ts, tz=tz)
+            return datetime.fromtimestamp(ts)
+        return datetime.fromtimestamp(ts, tz=tz)
 
 
 @pytest.mark.asyncio
@@ -462,6 +486,93 @@ def test_cron_slot_midday_and_close():
     assert worker._slot_in_window(close) == "close"
 
 
+class _CronAsk:
+    """Stand-in for ask_command: records calls and plays back a script of
+    (portfolio moves made, result or exception) for each."""
+
+    def __init__(self, moves=0, outcome=None):
+        self.moves = moves
+        self.outcome = outcome or CommandResult.ok("done")
+        self.calls = 0
+
+    async def execute(self, ctx):
+        self.calls += 1
+        ctx.portfolio_mutation_count += self.moves
+        if isinstance(self.outcome, Exception):
+            raise self.outcome
+        return self.outcome
+
+
+def _cron_worker(store, ask, signal=None):
+    from src.contexts.policy import PERMISSIVE
+    from src.paper_portfolio_cron import TradingCronWorker
+
+    class _Contexts:
+        async def get_by_key(self, key):
+            return PERMISSIVE
+
+    class _Signal:
+        async def send_message(self, **kwargs):
+            pass
+
+    return TradingCronWorker(
+        store=store, ask_command=ask, signal_handler=signal or _Signal(),
+        context_registry=_Contexts(), bot_phone="+15550000000",
+    )
+
+
+def _set_cron_clock(monkeypatch, now):
+    monkeypatch.setattr(
+        "src.paper_portfolio_cron.dt",
+        SimpleNamespace(datetime=SimpleNamespace(now=lambda tz: now)),
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("now, fires", [
+    (datetime(2026, 12, 25, 9, 45, tzinfo=ET), False),   # Christmas
+    (datetime(2026, 12, 24, 12, 30, tzinfo=ET), True),   # half day, open
+    (datetime(2026, 12, 24, 15, 30, tzinfo=ET), False),  # half day, shut
+    (datetime(2026, 12, 23, 15, 30, tzinfo=ET), True),
+])
+async def test_cron_skips_holidays_and_early_closes(store, monkeypatch, now, fires):
+    await store.ensure_portfolio(CTX)
+    _set_cron_clock(monkeypatch, now)
+    ask = _CronAsk()
+    await _cron_worker(store, ask).tick()
+    assert ask.calls == (1 if fires else 0)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("moves, outcome, send_fails, calls", [
+    (1, CommandResult.ok("bought"), True, 1),
+    (1, CommandResult.error("LLM error 502"), False, 1),
+    (1, RuntimeError("boom"), False, 1),
+    # Sitting out silently is a finished window, not a failure.
+    (0, CommandResult.error("LLM returned no answer."), False, 1),
+    # Nothing traded yet, so these are still retried.
+    (0, CommandResult.error("LLM error 502"), False, 3),
+    (0, RuntimeError("boom"), False, 3),
+])
+async def test_cron_never_reruns_a_window_that_traded(
+    store, monkeypatch, moves, outcome, send_fails, calls,
+):
+    await store.ensure_portfolio(CTX)
+
+    class _DeadSignal:
+        async def send_message(self, **kwargs):
+            raise TimeoutError("signal-api timed out")
+
+    ask = _CronAsk(moves=moves, outcome=outcome)
+    worker = _cron_worker(store, ask, _DeadSignal() if send_fails else None)
+    for minute in (45, 46, 47):
+        _set_cron_clock(
+            monkeypatch, datetime(2026, 4, 29, 9, minute, tzinfo=ET),
+        )
+        await worker.tick()
+    assert ask.calls == calls
+
+
 @pytest.mark.asyncio
 async def test_cron_fired_today_uses_et_day_window(store):
     """Stamping a fire at noon ET means cron_fired_today returns True
@@ -587,6 +698,10 @@ async def test_reset_wipes_portfolio_state(store):
     await store.buy(CTX, "AAPL", qty=2.0, price=100.0)
     await store.tip(CTX, tipper_user_hash="u1", tipper_label="A", amount=10.0)
     await store.mark_cron_fired(CTX, "open")
+    await store.create_order(
+        CTX, ticker="AAPL", side="buy", kind="limit", trigger_price=90.0,
+        dollars=900.0,
+    )
     ok = await store.reset(CTX)
     assert ok is True
     p = await store.get_portfolio(CTX)
@@ -596,6 +711,8 @@ async def test_reset_wipes_portfolio_state(store):
     assert await store.list_trades(CTX, limit=10) == []
     assert await store.list_tips(CTX, limit=10) == []
     assert await store.cron_fired_today(CTX, "open") is False
+    # A surviving order would later spend the fresh seed.
+    assert await store.list_pending_orders() == []
 
 
 @pytest.mark.asyncio
@@ -820,6 +937,43 @@ async def test_orders_watcher_fires_stop_loss(store, open_market):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("prev_close, price, fires", [
+    (101.0, 100.0, False),  # 10:1 split: restated close far under the stop
+    (505.0, 500.0, False),  # 2:1 split
+    (960.0, 500.0, True),   # a real one-day crash
+    (905.0, 890.0, True),
+    (600.0, 890.0, True),   # stop placed today, after a jump
+    (590.0, 600.0, True),   # fell while the market was closed
+])
+async def test_stop_loss_is_held_only_after_a_split(
+    store, open_market, caplog, prev_close, price, fires,
+):
+    class _Quotes:
+        async def get_split_dates(self, symbol):
+            return [] if fires else [dt.date.today() + dt.timedelta(days=1)]
+
+        async def get_quote(self, symbol):
+            return SimpleNamespace(price=price, prev_close=prev_close)
+
+    await store.buy(CTX, "NVDA", qty=0.9, price=1000.0)
+    await store.create_order(
+        CTX, ticker="NVDA", side="sell", kind="stop", trigger_price=900.0,
+        close_position=True,
+    )
+    executor = PaperPortfolioExecutor(store, _Quotes())
+    stats = await executor.try_fill_pending()
+    await executor.try_fill_pending()
+    position = await store.get_position(CTX, "NVDA")
+    if fires:
+        assert stats["filled"] == 1
+        assert position is None
+    else:
+        assert stats["filled"] == stats["failed"] == 0
+        assert position.qty == pytest.approx(0.9)
+        assert caplog.text.count("NOT firing stop") == 1
+
+
+@pytest.mark.asyncio
 async def test_orders_watcher_groups_quotes_per_ticker(store, open_market):
     """Two pending orders on the same ticker should result in ONE
     quote fetch, not two — the watcher batches by ticker."""
@@ -1026,3 +1180,66 @@ async def test_status_parallelizes_quote_fetches(store, open_market):
     assert by_ticker["AAPL"]["mark_price"] == pytest.approx(200.0)
     assert by_ticker["TSLA"]["mark_price"] == pytest.approx(300.0)
     assert by_ticker["NVDA"]["mark_price"] == pytest.approx(100.0)
+
+
+@pytest.mark.asyncio
+async def test_btc_is_the_coin_in_paper_trades_too(store, open_market):
+    """!price BTC quotes the coin, so an order on BTC can't be for the ETF."""
+    from src.commands.ask_command import AskCommand
+    from src.commands.base import CommandContext
+
+    executor = PaperPortfolioExecutor(
+        store, _FakeProviders({"BTC": 45.0, "BTC-USD": 100_000.0, "ETH": 30.0}),
+    )
+    ask = AskCommand(llm=None, history=object(), portfolio_executor=executor)
+    ctx = CommandContext(
+        sender="+1", group_id="g", raw_message="", command="ask", args=[],
+    )
+    key = ctx.portfolio_key()
+    await ask._handle_portfolio_tool("portfolio_buy", {"ticker": "BTC", "dollars": 100, "reason": "r"}, ctx, [])
+    assert (await store.get_position(key, "BTC-USD")).qty == pytest.approx(0.001)
+    assert await store.get_position(key, "BTC") is None
+    # Shares bought before the change can still be sold.
+    await store.buy(key, "ETH", qty=1.0, price=30.0)
+    await ask._handle_portfolio_tool("portfolio_sell", {"ticker": "ETH", "qty": 1, "reason": "r"}, ctx, [])
+    assert await store.get_position(key, "ETH") is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["order", "settlement"])
+async def test_fill_is_announced_when_only_the_follow_up_was_written_up(store, kind):
+    from src.commands.base import CommandResult
+    from src.llm.tool_runtime import DONE_NOTE_HEADER
+    from src.paper_portfolio_orders import OrdersWorker
+
+    sent = []
+
+    async def send(recipient=None, message=None, **_):
+        sent.append(message)
+
+    async def execute(ctx):
+        return CommandResult.ok(f"{DONE_NOTE_HEADER}\nAlert #1 set")
+
+    async def policy(_group):
+        return SimpleNamespace(allows_command=lambda _c: True, default_bot_id=None)
+
+    worker = OrdersWorker(
+        store=store, executor=None, signal_handler=SimpleNamespace(send_message=send),
+        ask_command=SimpleNamespace(execute=execute),
+        context_registry=SimpleNamespace(get_by_key=policy),
+    )
+    if kind == "order":
+        await worker._fire_bot_reaction("group:g", [SimpleNamespace(
+            id=7, side="sell", status="filled", fill_qty=10.0, fill_price=200.0,
+            ticker="TSLA", kind="stop", trigger_price=210.0, reason="stop",
+            fill_note=None, contract_symbol=None,
+        )])
+        assert "Sold 10.0000 TSLA" in sent[0]
+    else:
+        await worker._fire_settlement_reaction("group:g", [{
+            "contract": "TSLA260116C00200000", "underlying": "TSLA", "qty": 1,
+            "intrinsic": 0.0, "proceeds": 0.0, "realized_pnl": -50.0,
+            "option_type": "call", "strike": 200.0, "spot": 190.0,
+        }])
+        assert "expired worthless" in sent[0]
+    assert len(sent) == 1 and "Alert #1 set" in sent[0]

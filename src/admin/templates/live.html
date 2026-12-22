@@ -160,7 +160,11 @@
 
     const src = new EventSource('{{ url_for("admin.live_stream") }}');
     src.onopen = () => { conn.textContent = 'live'; conn.style.color = '#6c6'; };
-    src.onerror = () => { conn.textContent = 'reconnecting…'; conn.style.color = '#c66'; };
+    src.onerror = () => {
+        // A login redirect (logged out, or the bot restarted) closes the stream for good.
+        conn.textContent = src.readyState === EventSource.CLOSED ? 'disconnected, reload the page' : 'reconnecting…';
+        conn.style.color = '#c66';
+    };
     src.onmessage = (msg) => {
         try { append(JSON.parse(msg.data)); }
         catch (e) { console.error('bad event', e, msg.data); }

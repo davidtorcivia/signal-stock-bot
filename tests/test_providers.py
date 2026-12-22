@@ -4,17 +4,21 @@ Tests for financial data providers.
 
 import pytest
 from unittest.mock import AsyncMock, patch, MagicMock
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 
 from src.providers import (
     YahooFinanceProvider,
     AlphaVantageProvider,
     ProviderManager,
+    TwelveDataProvider,
+    HistoricalBar,
+    ProviderError,
     Quote,
     SymbolNotFoundError,
     RateLimitError,
     ProviderCapability,
 )
+from src.providers.manager import _trim_to_period
 
 
 class TestYahooFinanceProvider:
@@ -147,6 +151,153 @@ class TestAlphaVantageProvider:
                 await av_provider.get_quote("IBM")
             
             assert exc_info.value.retry_after == 60
+
+
+class TestFallbackHistoryWindow:
+    """When Yahoo is down, the fallback's history must still cover the
+    period that was asked for: the chart's percentage runs from bar one."""
+
+    def _manager(self, provider, bars):
+        """Yahoo failing, then `provider` answering with canned bars"""
+        yahoo = MagicMock()
+        yahoo.name = "yahoo"
+        yahoo.capabilities = {ProviderCapability.HISTORICAL}
+        yahoo.get_historical = AsyncMock(side_effect=RateLimitError(retry_after=60))
+        manager = ProviderManager(enable_cache=False)
+        manager.add_provider(yahoo)
+        provider._request = AsyncMock(return_value=bars)
+        manager.add_provider(provider)
+        return manager
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("period, size, oldest", [
+        ("3mo", "compact", timedelta(days=92)),
+        ("1y", "full", timedelta(days=366)),
+    ])
+    async def test_alphavantage_history_is_cut_to_the_period(self, period, size, oldest):
+        today = datetime.now().date()
+        provider = AlphaVantageProvider("key")
+        bar = {"1. open": "1", "2. high": "1", "3. low": "1", "4. close": "1",
+               "5. volume": "1"}
+        manager = self._manager(provider, {"Time Series (Daily)": {
+            (today - timedelta(days=n)).isoformat(): bar for n in range(5000)
+        }})
+        bars = await manager.get_historical("AAPL", period, "1d")
+        assert provider._request.await_args.args[0]["outputsize"] == size
+        assert bars[0].timestamp.date() == today - oldest
+        assert bars[-1].timestamp.date() == today
+
+    @pytest.mark.asyncio
+    async def test_alphavantage_passes_on_intraday(self):
+        provider = AlphaVantageProvider("key")
+        manager = self._manager(provider, {})
+        with pytest.raises(ProviderError, match="no 5m bars"):
+            await manager.get_historical("AAPL", "1d", "5m")
+        provider._request.assert_not_called()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("period, interval, size", [
+        ("1d", "5m", 78), ("5d", "15m", 130), ("1mo", "1h", 147),
+        ("3mo", "1d", 63), ("1y", "1d", 252), ("5y", "1wk", 260),
+    ])
+    async def test_twelvedata_asks_for_enough_bars(self, period, interval, size):
+        provider = TwelveDataProvider("key")
+        provider._request = AsyncMock(return_value={"values": [{
+            "datetime": "2026-04-29", "open": 1, "high": 1, "low": 1, "close": 1,
+        }]})
+        await provider.get_historical("AAPL", period, interval)
+        assert provider._request.await_args.args[1]["outputsize"] == size
+
+    @pytest.mark.parametrize("period, kept", [
+        ("1d", 1), ("5d", 5), ("max", 9), ("ytd", 9), ("3mo", 9),
+    ])
+    def test_old_sessions_are_kept_rather_than_returning_nothing(self, period, kept):
+        """The newest bar is years old here, as over a long halt; short
+        periods still mean the latest sessions."""
+        bars = [
+            HistoricalBar(datetime(2020, 4, day, 9, 30), 1, 1, 1, 1, 1)
+            for day in range(1, 10)
+        ]
+        assert len(_trim_to_period(bars, period)) == kept
+
+    def test_timezone_aware_bars_are_trimmed_too(self):
+        now = datetime.now(timezone.utc)
+        bars = [
+            HistoricalBar(now - timedelta(days=n), 1, 1, 1, 1, 1)
+            for n in (400, 5, 0)
+        ]
+        assert _trim_to_period(bars, "1mo") == bars[1:]
+
+
+class TestSplitDates:
+    @pytest.mark.asyncio
+    async def test_dates_come_from_the_first_provider_that_has_them(self):
+        import pandas as pd
+        manager = ProviderManager(enable_cache=False)
+        manager.add_provider(AlphaVantageProvider("key"))
+        manager.add_provider(YahooFinanceProvider())
+        splits = pd.Series(
+            [4.0, 10.0],
+            index=pd.DatetimeIndex(["2021-07-20", "2024-06-10"], tz="America/New_York"),
+        )
+        with patch("src.providers.yahoo.yf.Ticker") as ticker:
+            ticker.return_value.splits = splits
+            dates = await manager.get_split_dates("NVDA")
+        assert [d.isoformat() for d in dates] == ["2021-07-20", "2024-06-10"]
+
+
+class TestCacheLifetimes:
+    """Prices and bars must not outlive their usefulness: paper trades
+    fill at cached quotes and the TA commands read the last bar."""
+
+    @pytest.fixture
+    def cached(self, monkeypatch):
+        """(manager, provider, advance) over a clean cache and a fake clock"""
+        import time as real_time
+        clock = [real_time.time()]
+        monkeypatch.setattr("src.cache.time.time", lambda: clock[0])
+        manager = ProviderManager()
+        manager._cache.clear_all()
+        provider = MagicMock()
+        provider.name = "yahoo"
+        provider.capabilities = {
+            ProviderCapability.QUOTE, ProviderCapability.HISTORICAL,
+        }
+        provider.get_quote = AsyncMock(return_value=MagicMock())
+        provider.get_historical = AsyncMock(return_value=[MagicMock()])
+        manager.add_provider(provider)
+
+        def advance(seconds):
+            clock[0] += seconds
+
+        yield manager, provider, advance
+        manager._cache.clear_all()
+
+    @pytest.mark.asyncio
+    async def test_quote_is_refetched_after_a_minute(self, cached):
+        manager, provider, advance = cached
+        await manager.get_quote("NVDA")
+        advance(30)
+        await manager.get_quote("NVDA")
+        assert provider.get_quote.await_count == 1
+        advance(31)
+        await manager.get_quote("NVDA")
+        assert provider.get_quote.await_count == 2
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("period, interval, lifetime", [
+        ("1d", "5m", 60), ("1mo", "1h", 60),
+        ("1y", "1d", 600), ("max", "1mo", 600),
+    ])
+    async def test_history_is_refetched(self, cached, period, interval, lifetime):
+        manager, provider, advance = cached
+        await manager.get_historical("NVDA", period, interval)
+        advance(lifetime - 1)
+        await manager.get_historical("NVDA", period, interval)
+        assert provider.get_historical.await_count == 1
+        advance(2)
+        await manager.get_historical("NVDA", period, interval)
+        assert provider.get_historical.await_count == 2
 
 
 class TestProviderManager:

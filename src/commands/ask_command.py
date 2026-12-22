@@ -47,7 +47,7 @@ from .portfolio_command import (
 )
 from ..charts.portfolio import render_portfolio_image
 from ..database import hash_phone
-from ..group_log import BOT_SENDER
+from ..group_log import BOT_SENDER, recent_around
 from ..paper_portfolio import (
     SOURCE_CRON,
     SOURCE_REACTIVE,
@@ -58,6 +58,7 @@ from ..options_symbols import (
     friendly_name as _opt_friendly_name,
     normalize_contract as _opt_normalize_contract,
 )
+from ..emby import LIBRARY_TOOL_NAME, dispatch_library_tool, library_tool_schemas
 from ..predictions import PredictionStore
 from ..llm import (
     LLMClient,
@@ -79,6 +80,7 @@ from ..llm.mcp_broker import (
 )
 from ..llm.prompt_cache import PromptCachePlan
 from ..llm.summarizer import render_summary_for_prompt
+from ..llm.resilience import LLMHTTPFailure
 from ..llm.prompt_compiler import (
     PromptCompiler,
     StablePromptBlock,
@@ -97,6 +99,7 @@ from ..llm.output_safety import (
     strip_tool_call_leak as _strip_tool_call_leak,
 )
 from ..signal.message_text import normalize_signal_text
+from ..utils import resolve_offline
 from ..signal.audio import AUDIO_OUTPUT_FORMAT, AUDIO_OUTPUT_MIME
 from ..bots.models import (
     AUDIO_PART_STYLE_AUDIO_URL,
@@ -395,6 +398,38 @@ def _context_prompt_for(ctx) -> Optional[str]:
     return None
 
 
+def _public_llm_error(error: LLMError) -> str:
+    """What the chat is told about a failed model call.
+
+    Provider response bodies and connection errors can carry account ids and
+    host names, so only the wordings we wrote ourselves pass through.
+    """
+    cause = error.__cause__
+    if (
+        (isinstance(cause, LLMHTTPFailure) and cause.status in (401, 429))
+        or isinstance(cause, asyncio.TimeoutError)
+        or isinstance(getattr(cause, "__cause__", None), asyncio.TimeoutError)
+    ):
+        return str(error)
+    return "I couldn't reach my model just now. Try again in a minute."
+
+
+def _recent_turns_text(prior: list[dict], turns: int = 6, chars: int = 600) -> str:
+    """The last few history turns as plain text, each clipped to `chars`."""
+    lines = []
+    for turn in prior[-turns:]:
+        content = turn.get("content") or ""
+        if isinstance(content, list):  # replayed images: keep the text part
+            content = " ".join(
+                part.get("text") or "" for part in content
+                if part.get("type") == "text"
+            )
+        if len(content) > chars:
+            content = content[:chars] + "…"
+        lines.append(f"{turn.get('role')}: {content}")
+    return "\n".join(lines)
+
+
 class AskCommand(BaseCommand):
     name = "ask"
     aliases = ["a"]
@@ -470,6 +505,8 @@ class AskCommand(BaseCommand):
         # separate from MemoryStore: the journal is paragraph-style
         # narrative, MemoryStore is structured key-value facts.
         self.portfolio_journal = portfolio_journal
+        # EmbyLibrary, set by main.py. The tool shows only in allowed chats.
+        self.media_library = None
         self.subject_resolver: Optional[SubjectResolver] = None
         # Optional DeepThinkClient — when set and the per-context policy
         # allows it, exposed to the writer LLM as a `deep_think` tool.
@@ -550,7 +587,7 @@ class AskCommand(BaseCommand):
             override = getattr(policy, "history_turns_override", None)
             if override is not None:
                 return max(0, int(override))
-        return self.llm.store.get_int("llm_history_turns", 6, min_value=0)
+        return self.llm.store.get_int("llm_history_turns", 12, min_value=0)
 
     def _live_group_ctx(self) -> int:
         return self.llm.store.get_int("group_context_messages", 0, min_value=0)
@@ -633,11 +670,16 @@ class AskCommand(BaseCommand):
             if ctx.policy is not None else None
         )
         # ponytail: single-row 10-min lookback; widen if follow-ups skip a message
-        rows = await self.group_log.recent(
-            ctx.group_id, limit=3, exclude_last=1, floor_at=floor_at,
+        rows = await recent_around(
+            self.group_log, ctx.group_id, 3,
+            getattr(ctx, "message_timestamp", None), floor_at,
         )
         for row in reversed(rows):
-            if row.get("bot_id") is not None or row.get("sender") == BOT_SENDER:
+            if (
+                row.get("newer")
+                or row.get("bot_id") is not None
+                or row.get("sender") == BOT_SENDER
+            ):
                 continue
             if time.time() - (row.get("created_at") or 0) > 600:
                 return ""
@@ -742,27 +784,45 @@ class AskCommand(BaseCommand):
             getattr(ctx.policy, "purge_floor_at", None)
             if ctx.policy is not None else None
         )
-        msgs = await self.group_log.recent(
-            ctx.group_id, limit=limit, exclude_last=1,
-            floor_at=floor_at,
+        msgs = await recent_around(
+            self.group_log, ctx.group_id, limit, ctx.message_timestamp, floor_at,
         )
         if not msgs:
             return "", []
 
         # Ambient context is a delta, not a rolling replay. Once this bot has
-        # persisted a newer conversation turn, older room chatter has already
+        # answered, chatter older than the question it answered has already
         # served its purpose and repeating it on every request both wastes
-        # tokens and re-anchors the model on a stale aside. This timestamp
-        # cursor is per-bot because `prior` is already bot-scoped.
-        history_cutoff = max(
-            (
-                float(turn.get("_created_at"))
-                for turn in (prior or [])
-                if turn.get("_created_at") is not None
-            ),
-            default=None,
+        # tokens and re-anchors the model on a stale aside. The cursor sits at
+        # that question, not at the reply: a reply is stamped when it is
+        # finished, and lines posted while it was being written were never
+        # seen. It is per-bot because `prior` is already bot-scoped.
+        last_reply = next(
+            (t for t in reversed(prior or []) if t.get("role") == "assistant"),
+            None,
         )
-        if history_cutoff is not None:
+        answered_ts = next(
+            (
+                t.get("_source_message_ts") for t in (prior or [])
+                if last_reply is not None
+                and t.get("_turn_id") == last_reply.get("_parent_turn_ref")
+            ),
+            None,
+        )
+        answered_at = next(
+            (
+                i for i, msg in enumerate(msgs)
+                if answered_ts is not None
+                and msg.get("message_ts") == answered_ts
+            ),
+            None,
+        )
+        # Rows from before source timestamps were stored, or a question that
+        # has scrolled out of the window: fall back to the write time.
+        history_cutoff = last_reply.get("_created_at") if last_reply else None
+        if answered_at is not None:
+            msgs = msgs[answered_at + 1:]
+        elif history_cutoff is not None:
             msgs = [
                 msg for msg in msgs
                 if float(msg.get("created_at") or 0) > history_cutoff
@@ -897,6 +957,7 @@ class AskCommand(BaseCommand):
                 ),
                 "sender": m.get("sender"),
                 "bot_id": m.get("bot_id"),
+                "newer": m.get("newer", False),
             })
         if not lines:
             return "", []
@@ -1137,6 +1198,7 @@ class AskCommand(BaseCommand):
             if dt_status.get("ready") and policy_ok and bot_ok:
                 schemas.append(_DEEP_THINK_TOOL_SCHEMA)
         schemas.extend(memory_tool_schemas(self.memory_store, policy))
+        schemas.extend(library_tool_schemas(getattr(self, "media_library", None), policy))
         # predict_self: the bot's own prediction logging tool. Distinct from
         # `bot__predict` (which the writer can already invoke to log a
         # prediction on the asker's behalf) — this one authors as the bot
@@ -1233,6 +1295,8 @@ class AskCommand(BaseCommand):
                 ),
             )
 
+        status_images: list = []
+
         async def execute_call(
             call: dict, ledger: ToolCallLedger,
         ) -> ToolExecution:
@@ -1250,6 +1314,12 @@ class AskCommand(BaseCommand):
                     name, "ERROR: tool returned no result", ok=False,
                 ),
             }
+            if name == "portfolio_status" and local_attachments:
+                # Status re-read after a trade: only the latest card goes out.
+                attachments[:] = [
+                    a for a in attachments if a not in status_images
+                ]
+                status_images[:] = local_attachments
             return ToolExecution(
                 message=message,
                 attachments=local_attachments,
@@ -1280,6 +1350,10 @@ class AskCommand(BaseCommand):
             outcome.stop_reason, outcome.rounds, outcome.calls,
             outcome.parallel_batches,
         )
+        # An unprompted reply may choose silence; anyone who asked needs to
+        # hear what was done, or they will ask for it again.
+        if not outcome.content and not caller_ctx.implicit_reason:
+            return outcome.done_note
         return outcome.content
 
     _DEFAULT_RESEARCH_HANDOFF = (
@@ -1485,6 +1559,12 @@ class AskCommand(BaseCommand):
 
         return await _compose(messages)
 
+    @staticmethod
+    def _bot_prediction_hash(caller_ctx: CommandContext) -> str:
+        """The user_hash this bot's own predictions are stored under."""
+        bot = getattr(caller_ctx, "bot", None)
+        return hash_phone(f"{BOT_SENDER}:{bot.id}" if bot else BOT_SENDER)
+
     async def _handle_predict_self_tool(
         self,
         args: dict,
@@ -1528,13 +1608,12 @@ class AskCommand(BaseCommand):
                 getattr(active_bot, "display_name", None)
                 or (self.name_registry.bot_name if self.name_registry else "Bot")
             )
-            bot_user_hash = hash_phone(f"{BOT_SENDER}:{active_bot.id}")
         else:
             bot_label = (
                 self.name_registry.bot_name
                 if self.name_registry is not None else "Bot"
             )
-            bot_user_hash = hash_phone(BOT_SENDER)
+        bot_user_hash = self._bot_prediction_hash(caller_ctx)
         try:
             pred_id = await store.create(
                 user_hash=bot_user_hash,
@@ -1596,7 +1675,8 @@ class AskCommand(BaseCommand):
         assert parsed is not None
 
         # Caller-as-predictor enforcement: the LLM tool can only revise
-        # the asker's own pending prediction, not someone else's. Without
+        # the asker's own pending prediction or one this bot made in this
+        # chat (its hash is the same everywhere), not someone else's. Without
         # this, a prompt-injected message in a group chat could coax
         # Sigil into rewriting another member's claim within their
         # 15-min grace window.
@@ -1605,6 +1685,14 @@ class AskCommand(BaseCommand):
         )
 
         try:
+            pred = await store.get(pred_id)
+            bot_hash = self._bot_prediction_hash(caller_ctx)
+            if (
+                pred is not None
+                and pred.user_hash == bot_hash
+                and pred.context_key == caller_ctx.context_key()
+            ):
+                caller_user_hash = bot_hash
             status = await store.update_pending(
                 pred_id,
                 claim=parsed["claim"],
@@ -1741,6 +1829,20 @@ class AskCommand(BaseCommand):
                 image_note = ""
 
             return render_status(snap, bot_name=self._bot_label(caller_ctx)) + image_note
+
+        if name in ("portfolio_buy", "portfolio_sell", "portfolio_place_order"):
+            # "BTC" means the coin here too, as it does for !price. Shares
+            # already held under the literal ticker can still be sold.
+            typed = str(args.get("ticker") or "").strip().upper()
+            listed, _ = resolve_offline(typed) or (typed, None)
+            if listed == f"{typed}-USD":
+                selling = name == "portfolio_sell" or args.get("side") == "sell"
+                if not (
+                    selling
+                    and await executor.store.get_position(ctx_key, typed)
+                    and not await executor.store.get_position(ctx_key, listed)
+                ):
+                    args = {**args, "ticker": listed}
 
         if name == "portfolio_buy":
             ticker = str(args.get("ticker") or "").strip().upper()
@@ -2540,6 +2642,7 @@ class AskCommand(BaseCommand):
         is_memory = name in ("remember", "recall", "forget") and (
             self.memory_store is not None
         )
+        is_library = name == LIBRARY_TOOL_NAME
         is_predict_self = (
             name == "predict_self" and self.prediction_store is not None
         )
@@ -2561,6 +2664,8 @@ class AskCommand(BaseCommand):
                 "portfolio_option_quote",
                 "portfolio_buy_option",
                 "portfolio_sell_option",
+                "portfolio_write_option",
+                "portfolio_close_option",
             )
             and self.portfolio_executor is not None
         )
@@ -2587,6 +2692,10 @@ class AskCommand(BaseCommand):
             elif is_memory:
                 content = await self._handle_memory_tool(
                     name, args, caller_ctx
+                )
+            elif is_library:
+                content = await dispatch_library_tool(
+                    self.media_library, args, caller_ctx,
                 )
             elif is_deep_think:
                 # Policy gate is also checked when filtering schemas in
@@ -2792,15 +2901,19 @@ class AskCommand(BaseCommand):
         context_key = ctx.context_key()
         is_group = ctx.group_id is not None
 
-        # The reset/clear/forget subcommand is only valid when the user
-        # explicitly invoked !ask. For implicit asks (reactor-triggered
-        # spontaneous replies), the user's message could legitimately
-        # start with any of these words ("Reset the alarms", "Clear the
-        # table") — we must not interpret it as a history wipe.
-        if (
-            ctx.args
-            and ctx.args[0].lower() in ("reset", "clear", "forget")
-            and not getattr(ctx, "implicit_reason", None)
+        # The reset/clear/forget subcommand has to be the whole command, and
+        # typed as one. Ordinary messages start with these words all the
+        # time ("forget it", "clear skies tomorrow?"), so talking to the bot
+        # only wipes history with the single word "reset", and a spontaneous
+        # reply never does.
+        subcommand = " ".join(ctx.args).lower()
+        if not ctx.implicit_reason and (
+            subcommand == "reset"
+            or (
+                not ctx.routed_from_chat
+                and subcommand
+                in ("clear", "forget", "reset history", "clear history")
+            )
         ):
             removed = await self.history.clear(context_key)
             return CommandResult.ok(f"Cleared {removed} conversation turn(s).")
@@ -2904,8 +3017,10 @@ class AskCommand(BaseCommand):
             visible_turns = history_turns + group_turns
             reply_turn_id = self._find_reply_turn(ctx, visible_turns)
             latest_turn_id = None
+            # A line posted after the question is not what it follows.
             dated_turns = [
-                t for t in visible_turns if t.get("created_at") is not None
+                t for t in visible_turns
+                if t.get("created_at") is not None and not t.get("newer")
             ]
             if dated_turns:
                 latest_turn_id = max(
@@ -3557,6 +3672,16 @@ class AskCommand(BaseCommand):
                     "this chat may have stored about someone."
                 )
 
+            library_directive = ""
+            if library_tool_schemas(self.media_library, ctx.policy):
+                library_directive = (
+                    f"This chat shares a movie and TV server. If `{LIBRARY_TOOL_NAME}` "
+                    "is among your tools: call it before recommending something "
+                    "to watch or saying whether a title is on the server, and "
+                    "only name titles it returned as being there. You can't "
+                    "add or replace titles yourself, so never claim you did."
+                )
+
             prompt_override = _context_prompt_for(ctx)
             writer = self._llm_for(ctx)
             base_system_prompt = writer._resolve_system_prompt(
@@ -3602,6 +3727,7 @@ class AskCommand(BaseCommand):
                 StablePromptBlock("deep_think_tool", _wrap_xml("deep_think_tool", deep_think_directive)),
                 StablePromptBlock("mcp_broker", _wrap_xml("mcp_broker", mcp_broker_directive)),
                 StablePromptBlock("memory_tools", _wrap_xml("memory_tools", memory_directive)),
+                StablePromptBlock("media_library", _wrap_xml("media_library", library_directive)),
                 StablePromptBlock("python_tool", _wrap_xml("python_tool", python_tool_directive)),
             ]
 
@@ -3818,6 +3944,13 @@ class AskCommand(BaseCommand):
                 )
                 use_tool_bot_mode = False
 
+            # The model that runs the tools in these modes never sees
+            # `messages`, so give it the last few turns to resolve follow-ups.
+            research_input = "\n\n".join(filter(None, [
+                _wrap_xml("conversation_history", _recent_turns_text(prior)),
+                current_user_content,
+            ]))
+
             typing_handler = self._handler_for_ctx(ctx)
             if use_tool_bot_mode and typing_handler is not None:
                 async with typing_handler.typing_indicator(
@@ -3826,7 +3959,7 @@ class AskCommand(BaseCommand):
                     answer = await self._run_tool_bot_handoff(
                         ctx=ctx,
                         question=question,
-                        research_input=current_user_content,
+                        research_input=research_input,
                         messages=messages,
                         attachments=attachments,
                         user_hash=user_hash,
@@ -3837,7 +3970,7 @@ class AskCommand(BaseCommand):
                 answer = await self._run_tool_bot_handoff(
                     ctx=ctx,
                     question=question,
-                    research_input=current_user_content,
+                    research_input=research_input,
                     messages=messages,
                     attachments=attachments,
                     user_hash=user_hash,
@@ -3851,7 +3984,7 @@ class AskCommand(BaseCommand):
                     answer = await self._run_research_handoff(
                         ctx=ctx,
                         question=question,
-                        research_input=current_user_content,
+                        research_input=research_input,
                         messages=messages,
                         attachments=attachments,
                         user_hash=user_hash,
@@ -3861,7 +3994,7 @@ class AskCommand(BaseCommand):
                 answer = await self._run_research_handoff(
                     ctx=ctx,
                     question=question,
-                    research_input=current_user_content,
+                    research_input=research_input,
                     messages=messages,
                     attachments=attachments,
                     user_hash=user_hash,
@@ -3892,8 +4025,22 @@ class AskCommand(BaseCommand):
             return CommandResult.error(f"LLM not configured: {e}")
         except LLMError as e:
             logger.warning(f"LLM error for {ctx.sender[-4:]}: {e}")
-            return CommandResult.error(str(e))
+            if not ctx.done_note:
+                return CommandResult.error(_public_llm_error(e))
+            answer = ctx.done_note
 
+        # A finished chart or card is worth sending even when the model wrote
+        # nothing. Silence is a valid choice for spontaneous and scheduled runs.
+        caption = (
+            "Here you go."
+            if attachments
+            and not ctx.implicit_reason
+            and not ctx.automation_source
+            else ""
+        )
+        if not ctx.implicit_reason:
+            answer = answer or ctx.done_note
+        answer = answer or caption
         if not answer:
             return CommandResult.error("LLM returned no answer.")
 
@@ -3904,7 +4051,7 @@ class AskCommand(BaseCommand):
         # as literal output — and it prevents leaks from round-tripping
         # through history. Same for pseudo-tool-call markup the model
         # wrote as text instead of a real tool_calls payload.
-        answer = _strip_tool_call_leak(_strip_meta_leak(answer))
+        answer = _strip_tool_call_leak(_strip_meta_leak(answer)) or caption
         # Re-check: if scaffolding was the ENTIRE output, the strip just
         # emptied the answer. Without this guard an empty assistant turn
         # would be persisted (breaking the user/assistant alternation on

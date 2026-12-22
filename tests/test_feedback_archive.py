@@ -413,13 +413,12 @@ def test_admin_purge_keeps_the_archive(tmp_path, bg_loop):
         context_registry=registry, dispatcher=SimpleNamespace(archive=archive),
     )
     client = app.test_client()
-    with client.session_transaction() as s:
-        s["authenticated"] = True
-        s["csrf_token"] = "tok"
+    from tests.admin_login import log_in
+    log_in(client, csrf_token="tok")
     resp = client.post(
         f"/admin/contexts/{context_id}/purge", data={"csrf_token": "tok"},
     )
-    assert resp.status_code == 302
+    assert resp.status_code == 302 and "login" not in resp.location
 
     conn = sqlite3.connect(db)
     keys = sorted(r[0] for r in conn.execute("SELECT context_key FROM archive_messages"))

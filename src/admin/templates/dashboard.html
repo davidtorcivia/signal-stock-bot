@@ -230,8 +230,8 @@
             <tr><th>Evaluated</th><td>{{ r.evaluations }}</td></tr>
             <tr><th>Reacted</th><td>{{ r.reactions_sent }}{% if r.evaluations and r.reactions_sent %} <span class="muted">({{ '%.0f%%'|format(r.reactions_sent / r.evaluations * 100) }})</span>{% endif %}
                 {% if r.top_emojis %}<span class="muted"> · {% for emoji, n in r.top_emojis %}{{ emoji }}×{{ n }}{% if not loop.last %} {% endif %}{% endfor %}</span>{% endif %}</td></tr>
-            <tr><th>Skipped before</th><td class="small">disabled {{ r.skipped_disabled }} · cooldown {{ r.skipped_cooldown }} · short {{ r.skipped_short }} · replying {{ r.skipped_will_reply }}</td></tr>
-            <tr><th>Dropped after</th><td class="small">no react {{ r.skipped_no_tool }} · budget {{ r.skipped_budget }} · repeat {{ r.skipped_repeat }} · low score {{ r.skipped_low_score }}</td></tr>
+            <tr><th>Skipped before</th><td class="small">disabled {{ r.skipped_disabled }} · cooldown {{ r.skipped_cooldown }} · short {{ r.skipped_short }} · replying {{ r.skipped_will_reply }} · budget {{ r.skipped_budget }}</td></tr>
+            <tr><th>Dropped after</th><td class="small">no react {{ r.skipped_no_tool }} · repeat {{ r.skipped_repeat }} · low score {{ r.skipped_low_score }}</td></tr>
             {% if r.by_score %}<tr><th>Score spread</th><td class="small">{% for s, n in r.by_score %}{{ s }}: {{ n }}{% if not loop.last %} · {% endif %}{% endfor %}{% if r.avg_score %} <span class="muted">(avg {{ '%.1f'|format(r.avg_score) }})</span>{% endif %}</td></tr>{% endif %}
             <tr><th>Errors</th><td>{{ r.errors }}</td></tr>
         </table>

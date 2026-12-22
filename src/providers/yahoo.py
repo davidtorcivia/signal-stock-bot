@@ -15,9 +15,10 @@ open interest and implied vol, but no greeks.
 import logging
 import math
 import re
-from datetime import datetime
+from datetime import date, datetime
 
 import yfinance as yf
+from yfinance.exceptions import YFRateLimitError
 
 from ..executor import run_blocking
 
@@ -143,6 +144,9 @@ class YahooFinanceProvider(BaseProvider):
             )
         except SymbolNotFoundError:
             raise
+        except (YFRateLimitError, OSError) as e:  # OSError: curl_cffi's errors
+            logger.error(f"Yahoo unavailable for {symbol}: {e}")
+            raise ProviderError("Yahoo is unavailable")
         except Exception as e:
             logger.error(f"Failed to get quote for {symbol}: {e}")
             raise SymbolNotFoundError(f"Symbol not found: {symbol}")
@@ -211,6 +215,13 @@ class YahooFinanceProvider(BaseProvider):
         
         return bars
     
+    async def get_split_dates(self, symbol: str) -> list[date]:
+        """Ex-dates of the symbol's past stock splits, oldest first."""
+        splits = await run_blocking(
+            lambda: yf.Ticker(symbol).splits, timeout=25.0,
+        )
+        return [ts.date() for ts in splits.index]
+
     async def get_fundamentals(self, symbol: str) -> Fundamentals:
         return await run_blocking(self._get_fundamentals_sync, symbol)
     
@@ -221,13 +232,19 @@ class YahooFinanceProvider(BaseProvider):
         if not info or 'shortName' not in info:
             raise SymbolNotFoundError(f"No fundamental data for {symbol}")
         
+        # Yahoo sends this one as a percentage (0.39 is 0.39%); Fundamentals
+        # holds a fraction, which is what Alpha Vantage sends.
+        dividend_yield = info.get('dividendYield')
+        if dividend_yield is not None:
+            dividend_yield /= 100
+        
         return Fundamentals(
             symbol=symbol.upper(),
             name=info.get('shortName', symbol),
             pe_ratio=info.get('trailingPE'),
             eps=info.get('trailingEps'),
             market_cap=info.get('marketCap'),
-            dividend_yield=info.get('dividendYield'),
+            dividend_yield=dividend_yield,
             fifty_two_week_high=info.get('fiftyTwoWeekHigh'),
             fifty_two_week_low=info.get('fiftyTwoWeekLow'),
             sector=info.get('sector'),

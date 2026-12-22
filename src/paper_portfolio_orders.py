@@ -32,8 +32,9 @@ import asyncio
 import logging
 
 from .commands.base import CommandContext
+from .llm.tool_runtime import DONE_NOTE_HEADER
 from .paper_portfolio import (
-    PortfolioStore, SOURCE_ORDER, parse_portfolio_key,
+    PortfolioStore, SHORT, SOURCE_ORDER, parse_portfolio_key,
 )
 from .paper_portfolio_executor import (
     PaperPortfolioExecutor,
@@ -369,6 +370,9 @@ class OrdersWorker:
         plural = "s" if n != 1 else ""
         header = f"⌁ Option{plural} settled at expiration"
         body = result.text or ""
+        if body.startswith(DONE_NOTE_HEADER):
+            # It names only the follow-up, not what set it off.
+            body = "\n".join([*map(self._format_settlement, settlements), "", body])
         if not body.startswith("⌁") and not body.startswith("🔔"):
             body = f"{header}\n\n{body}"
         sender_handler = (
@@ -397,6 +401,20 @@ class OrdersWorker:
             )
 
     @staticmethod
+    def _short_outcome(s: dict) -> str:
+        """What a settled short did to cash: it pays intrinsic and gets
+        its collateral back (covered calls have none), so the "returned
+        to cash" wording for longs doesn't fit."""
+        if s["intrinsic"] > 0:
+            text = f"short settled ITM — paid ${s.get('cost') or 0.0:,.2f}"
+        else:
+            text = "short expired worthless — kept the premium"
+        collateral = s.get("collateral_released") or 0.0
+        if collateral > 0:
+            text += f", ${collateral:,.2f} collateral released"
+        return text
+
+    @staticmethod
     def _build_settlement_prompt(settlements: list[dict]) -> str:
         """Compose the synthetic-!ask body briefing the bot on which
         contracts just settled and asking for a short reaction."""
@@ -407,6 +425,12 @@ class OrdersWorker:
                 fname = _friendly(s["contract"])
             except Exception:
                 fname = s["contract"]
+            if s.get("side") == SHORT:
+                lines.append(
+                    f"- {fname}: {OrdersWorker._short_outcome(s)}. "
+                    f"Realized P/L: ${s['realized_pnl']:+,.2f}"
+                )
+                continue
             outcome = (
                 "ITM — cash-settled at intrinsic"
                 if s["intrinsic"] > 0 else
@@ -441,6 +465,11 @@ class OrdersWorker:
             fname = _friendly(s["contract"])
         except Exception:
             fname = s["contract"]
+        if s.get("side") == SHORT:
+            return (
+                f"⌁ {fname} {OrdersWorker._short_outcome(s)} "
+                f"(P/L ${s['realized_pnl']:+,.2f})"
+            )
         if s["intrinsic"] > 0:
             return (
                 f"⌁ {fname} settled ITM — ${s['proceeds']:,.2f} "
@@ -625,6 +654,8 @@ class OrdersWorker:
         plural = "s" if n != 1 else ""
         header = f"🔔 Order trigger{plural} fired"
         body = result.text or ""
+        if body.startswith(DONE_NOTE_HEADER):
+            body = "\n".join([*map(self._format_resolution, orders), "", body])
         if not body.startswith("🔔"):
             body = f"{header}\n\n{body}"
 

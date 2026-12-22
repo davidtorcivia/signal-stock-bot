@@ -4,21 +4,26 @@ Session / password / Signal-delivered 2FA plumbing for the admin UI.
 Flow:
   POST /admin/login  (password)
     → validates bcrypt hash
-    → generates 6-digit code, stores in session, DMs it to admin phone
+    → generates 6-digit code, keeps it in memory, DMs it to admin phone
   POST /admin/2fa    (code)
-    → verifies code, sets session["authenticated"] = True
-  POST /admin/logout → clears session
+    → verifies code, starts a server-side session
+  POST /admin/logout → ends that session
+
+The cookie only ever holds random ids. Flask session cookies are signed but
+readable, and an old copy stays valid, so codes, attempt counts and login
+state live in AdminSessions. That is per process: a restart logs admins out,
+and it relies on gunicorn running one worker.
 """
 
 import asyncio
-import hashlib
 import hmac
 import logging
 import secrets
+import threading
 import time
 from collections import defaultdict
 from functools import wraps
-from typing import Callable
+from typing import Callable, Optional
 
 import bcrypt
 from flask import (
@@ -69,18 +74,61 @@ def _generate_code() -> str:
     return f"{secrets.randbelow(1_000_000):06d}"
 
 
-def _hash_code(code: str) -> str:
-    """Hash the 2FA code before stashing in the session.
+class AdminSessions:
+    """Pending 2FA codes and logged-in sessions, keyed by random id."""
 
-    Flask sessions are signed (HMAC-protected) but not encrypted — the
-    payload is base64-decodable by anyone holding the cookie. If a session
-    cookie leaks (network capture on plain-HTTP LAN access, browser
-    extension, log scraping), an attacker who reads the cookie can extract
-    the still-active 6-digit code and bypass 2FA. Hashing keeps the cookie
-    from carrying the secret; only the verifier (which has the user's
-    submitted code) can recompute the hash and compare.
-    """
-    return hashlib.sha256(code.encode()).hexdigest()
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._pending: dict[str, dict] = {}
+        self._active: dict[str, float] = {}
+
+    def issue_code(self) -> tuple[str, str]:
+        """Return (pending id for the cookie, code to send)."""
+        now = time.time()
+        pending_id, code = secrets.token_urlsafe(32), _generate_code()
+        with self._lock:
+            self._pending = {k: p for k, p in self._pending.items() if p["expires"] > now}
+            self._pending[pending_id] = {
+                "code": code, "expires": now + TWOFA_TTL_SECONDS, "attempts": 0,
+            }
+        return pending_id, code
+
+    def has_pending(self, pending_id: Optional[str]) -> bool:
+        with self._lock:
+            entry = self._pending.get(pending_id)
+            return entry is not None and entry["expires"] > time.time()
+
+    def redeem(self, pending_id: Optional[str], submitted: str) -> bool:
+        """True once for the right code. The last allowed miss kills the code."""
+        with self._lock:
+            entry = self._pending.get(pending_id)
+            if entry is None or entry["expires"] <= time.time():
+                return False
+            if hmac.compare_digest(submitted.encode(), entry["code"].encode()):
+                del self._pending[pending_id]
+                return True
+            entry["attempts"] += 1
+            if entry["attempts"] >= TWOFA_MAX_ATTEMPTS:
+                del self._pending[pending_id]
+            return False
+
+    def start(self) -> str:
+        now = time.time()
+        sid = secrets.token_urlsafe(32)
+        with self._lock:
+            self._active = {k: t for k, t in self._active.items()
+                            if now - t < SESSION_LIFETIME_SECONDS}
+            self._active[sid] = now
+        return sid
+
+    def is_active(self, sid: Optional[str]) -> bool:
+        with self._lock:
+            started = self._active.get(sid)
+        return started is not None and time.time() - started < SESSION_LIFETIME_SECONDS
+
+    def end(self, sid: Optional[str]) -> None:
+        with self._lock:
+            self._active.pop(sid, None)
 
 
 def _client_ip() -> str:
@@ -103,12 +151,16 @@ def verify_csrf() -> bool:
     return bool(sent) and bool(expected) and secrets.compare_digest(sent, expected)
 
 
+def is_logged_in() -> bool:
+    return current_app.extensions["admin_sessions"].is_active(session.get("sid"))
+
+
 def admin_required(fn: Callable) -> Callable:
     """Redirect unauthenticated users to the login page."""
 
     @wraps(fn)
     def wrapped(*args, **kwargs):
-        if not session.get("authenticated"):
+        if not is_logged_in():
             return redirect(url_for("admin.login"))
         return fn(*args, **kwargs)
 
@@ -118,6 +170,7 @@ def admin_required(fn: Callable) -> Callable:
 def register_auth_routes(
     bp: Blueprint,
     *,
+    sessions: AdminSessions,
     password_hash: bytes,
     signal_handler,
     loop: asyncio.AbstractEventLoop,
@@ -127,7 +180,7 @@ def register_auth_routes(
 
     @bp.route("/login", methods=["GET", "POST"])
     def login():
-        if session.get("authenticated"):
+        if is_logged_in():
             return redirect(url_for("admin.dashboard"))
 
         error = None
@@ -142,11 +195,12 @@ def register_auth_routes(
                 else:
                     pw = request.form.get("password", "").encode()
                     if pw and bcrypt.checkpw(pw, password_hash):
-                        code = _generate_code()
-                        session["pending_2fa_hash"] = _hash_code(code)
-                        session["pending_2fa_expires"] = time.time() + TWOFA_TTL_SECONDS
-                        session["pending_2fa_attempts"] = 0
-                        session.pop("authenticated", None)
+                        # Every code sent costs an IP login slot until one
+                        # is entered correctly. Otherwise someone with the
+                        # password could guess a few times, log in again for
+                        # a fresh code, and never run out of guesses.
+                        rate_limiter.record(ip)
+                        session["pending_2fa"], code = sessions.issue_code()
                         _dispatch_2fa_code(code, signal_handler, loop, admin_phone)
                         return redirect(url_for("admin.twofa"))
                     rate_limiter.record(ip)
@@ -157,62 +211,38 @@ def register_auth_routes(
 
     @bp.route("/2fa", methods=["GET", "POST"])
     def twofa():
-        if session.get("authenticated"):
+        if is_logged_in():
             return redirect(url_for("admin.dashboard"))
-        if not session.get("pending_2fa_hash"):
+        pending_id = session.get("pending_2fa")
+        if not sessions.has_pending(pending_id):
+            session.pop("pending_2fa", None)
             return redirect(url_for("admin.login"))
 
         error = None
         if request.method == "POST":
             if not verify_csrf():
                 error = "Session expired, please reload and try again."
-            elif time.time() > session.get("pending_2fa_expires", 0):
-                _clear_pending()
-                return redirect(url_for("admin.login"))
-            elif session.get("pending_2fa_attempts", 0) >= TWOFA_MAX_ATTEMPTS:
-                # Charge the IP rate limiter so an attacker who has the
-                # password can't just keep re-logging in to get a fresh
-                # set of 2FA attempts. Every burnt 2FA cycle costs an IP
-                # login slot, capping brute-force throughput at
-                # LOGIN_RATE_LIMIT bursts per LOGIN_RATE_WINDOW.
-                rate_limiter.record(_client_ip())
-                _clear_pending()
-                error = "Too many attempts. Start over."
-            else:
-                submitted = request.form.get("code", "").strip()
-                expected_hash = session.get("pending_2fa_hash", "")
-                submitted_hash = _hash_code(submitted) if submitted else ""
-                if submitted and expected_hash and hmac.compare_digest(
-                    submitted_hash, expected_hash
-                ):
-                    _clear_pending()
-                    session["authenticated"] = True
-                    session["login_time"] = time.time()
-                    rate_limiter.reset(_client_ip())
-                    logger.info(f"Admin session started from {_client_ip()}")
-                    return redirect(url_for("admin.dashboard"))
-                session["pending_2fa_attempts"] = session.get("pending_2fa_attempts", 0) + 1
+            elif sessions.redeem(pending_id, request.form.get("code", "").strip()):
+                session.pop("pending_2fa", None)
+                session["sid"] = sessions.start()
+                rate_limiter.reset(_client_ip())
+                logger.info(f"Admin session started from {_client_ip()}")
+                return redirect(url_for("admin.dashboard"))
+            elif sessions.has_pending(pending_id):
                 error = "Incorrect code."
+            else:
+                error = "Too many attempts. Start over."
 
         return render_template("twofa.html", error=error, csrf_token=csrf_token())
 
     @bp.route("/logout", methods=["POST"])
     def logout():
         if verify_csrf():
+            sessions.end(session.get("sid"))
             session.clear()
         return redirect(url_for("admin.login"))
 
     return rate_limiter
-
-
-def _clear_pending() -> None:
-    for key in (
-        "pending_2fa_code",       # legacy key — clean up old sessions
-        "pending_2fa_hash",
-        "pending_2fa_expires",
-        "pending_2fa_attempts",
-    ):
-        session.pop(key, None)
 
 
 def _dispatch_2fa_code(

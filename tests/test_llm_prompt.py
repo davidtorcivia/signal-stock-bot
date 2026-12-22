@@ -8,6 +8,8 @@ Covers:
 """
 
 import asyncio
+import itertools
+import json
 import re
 import time
 from datetime import datetime, timezone
@@ -18,6 +20,7 @@ import pytest
 from src.commands.ask_command import (
     AskCommand,
     _adaptive_response_overrides,
+    _recent_turns_text,
     _strip_addressee_leak,
     _strip_meta_leak,
     _wants_extended_response,
@@ -25,10 +28,13 @@ from src.commands.ask_command import (
     STALENESS_THRESHOLD_SECONDS,
 )
 from src.commands.base import CommandContext
+from src.commands.dispatcher import CommandDispatcher
+from src.contexts.policy import ContextPolicy
 from src.bots.models import Bot
-from src.llm.client import DEFAULT_SYSTEM_PROMPT
+from src.llm.client import DEFAULT_SYSTEM_PROMPT, LLMError
 from src.llm.history import ConversationHistory, format_history_timestamp
 from src.group_log import GroupMessageLog
+from src.llm.resilience import LLMHTTPFailure, LLMTransportFailure
 from src.commands.tools import BotCommandTools
 
 
@@ -87,6 +93,7 @@ def test_wrap_xml_strips_inner_whitespace():
 def test_bot_tool_args_description_does_not_advertise_other_tools():
     cmd = SimpleNamespace(
         name="economy", description="Get economic data", usage="!eco CPI",
+        tool_description="",
     )
     schema = BotCommandTools._tool_schema(cmd)
     rendered = str(schema)
@@ -929,3 +936,354 @@ async def test_latest_turn_timestamp_returns_max(history):
     # Most recent turn is ~60s old, so timestamp should be near now-60.
     assert ts is not None
     assert time.time() - ts == pytest.approx(60, abs=5)
+
+
+# ---------- whole asks against a scripted model -------------------------------
+
+class _ScriptedLLM(_CapturingLLM):
+    """Plays back a list of messages; an exception in the list is raised."""
+
+    def __init__(self, *script):
+        super().__init__()
+        self.script = list(script)
+
+    async def chat_messages(self, messages, tools=None, **kwargs):
+        await super().chat_messages(messages, tools, **kwargs)
+        step = self.script.pop(0)
+        if isinstance(step, Exception):
+            raise step
+        return step
+
+
+def _says(text):
+    return {"role": "assistant", "content": text}
+
+
+_call_ids = itertools.count(1)
+
+
+def _calls(name, **arguments):
+    return {
+        "role": "assistant", "content": "",
+        "tool_calls": [{
+            "id": f"call-{next(_call_ids)}", "type": "function",
+            "function": {"name": name, "arguments": json.dumps(arguments)},
+        }],
+    }
+
+
+class _FakeExecutor:
+    def __init__(self):
+        self.cash = 10_000.0
+        self.buys = 0
+
+    async def status(self, ctx_key, label_hint=None):
+        return self.cash
+
+    async def execute_buy(self, ctx_key, *, ticker, dollars, **_kwargs):
+        self.buys += 1
+        self.cash -= dollars
+        return {
+            "ok": True, "qty_after": 5.0, "price": 200.0, "proceeds": dollars,
+            "avg_cost_after": 200.0, "cash_after": self.cash,
+        }
+
+
+@pytest.fixture
+def portfolio_cards(monkeypatch):
+    """Render a status as its cash figure instead of a real dashboard."""
+    monkeypatch.setattr(
+        "src.commands.ask_command.render_portfolio_image",
+        lambda cash, bot_name: f"card:{cash:.0f}",
+    )
+    monkeypatch.setattr(
+        "src.commands.ask_command.render_status",
+        lambda cash, bot_name: f"cash={cash:.0f}",
+    )
+
+
+def _ask_ctx(question, **kwargs):
+    kwargs.setdefault("bot", Bot(id=1, slug="sigil", display_name="Sigil"))
+    kwargs.setdefault("group_id", "group-1")
+    return CommandContext(
+        sender="+15551234123", raw_message=f"!ask {question}",
+        command="ask", args=question.split(), **kwargs,
+    )
+
+
+@pytest.mark.asyncio
+async def test_status_after_a_trade_is_fresh_and_only_its_card_is_sent(
+    portfolio_cards,
+):
+    llm = _ScriptedLLM(
+        _calls("portfolio_status"),
+        _calls("portfolio_buy", ticker="AAPL", dollars=1000, reason="cheap"),
+        _calls("portfolio_status"),
+        _says("bought some"),
+    )
+    ask = AskCommand(llm, _NoopHistory(), portfolio_executor=_FakeExecutor())
+
+    result = await ask.execute(_ask_ctx("buy $1000 of AAPL"))
+
+    assert "cash=9000" in llm.calls[-1][-1]["content"]
+    assert result.attachments == ["card:9000"]
+
+
+_BUY = {"ticker": "AAPL", "dollars": 1000, "reason": "cheap"}
+
+
+@pytest.mark.asyncio
+async def test_llm_failure_after_a_trade_reports_the_trade_instead_of_an_error(
+    tmp_path,
+):
+    llm = _ScriptedLLM(_calls("portfolio_buy", **_BUY), LLMError("HTTP 502"))
+    history = ConversationHistory(db_path=str(tmp_path / "h.db"))
+    ask = AskCommand(llm, history, portfolio_executor=_FakeExecutor())
+
+    result = await ask.execute(_ask_ctx("buy $1000 of AAPL"))
+
+    assert result.success
+    assert "Bought 5.0000 AAPL" in result.text
+    stored = await history.load("group:group-1", bot_id=1)
+    assert "Bought 5.0000 AAPL" in stored[-1]["content"]
+
+
+@pytest.mark.asyncio
+async def test_llm_failure_after_only_reading_is_still_an_error(portfolio_cards):
+    llm = _ScriptedLLM(_calls("portfolio_status"), LLMError("HTTP 502"))
+    ask = AskCommand(llm, _NoopHistory(), portfolio_executor=_FakeExecutor())
+
+    assert not (await ask.execute(_ask_ctx("how are we doing"))).success
+
+
+@pytest.mark.asyncio
+async def test_empty_answer_still_reports_a_trade():
+    llm = _ScriptedLLM(_calls("portfolio_buy", **_BUY), _says(""))
+    ask = AskCommand(llm, _NoopHistory(), portfolio_executor=_FakeExecutor())
+
+    result = await ask.execute(_ask_ctx("buy $1000 of AAPL"))
+    assert result.success and "Bought 5.0000 AAPL" in result.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("answer", ["", "<function=recall>\n</function>"])
+async def test_empty_answer_still_sends_the_finished_card(portfolio_cards, answer):
+    llm = _ScriptedLLM(_calls("portfolio_status"), _says(answer))
+    ask = AskCommand(llm, _NoopHistory(), portfolio_executor=_FakeExecutor())
+
+    result = await ask.execute(_ask_ctx("show the portfolio"))
+    assert result.success and result.text
+    assert result.attachments == ["card:10000"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("extra", [
+    {"implicit_reason": "maybe"}, {"automation_source": "cron"},
+])
+async def test_spontaneous_and_scheduled_asks_can_stay_silent(
+    portfolio_cards, extra,
+):
+    llm = _ScriptedLLM(_calls("portfolio_status"), _says(""))
+    ask = AskCommand(llm, _NoopHistory(), portfolio_executor=_FakeExecutor())
+
+    assert not (await ask.execute(_ask_ctx("check in", **extra))).success
+
+
+# ---------- messages posted while the bot was busy ----------------------------
+
+ALICE, BOB = "+15551234123", "+15550000002"
+
+
+@pytest.fixture
+def busy_room(tmp_path):
+    """An AskCommand over real stores, with group context switched on."""
+    class _Store(_PromptStore):
+        def get_int(self, key, default, *, min_value=None):
+            return 20 if key == "group_context_messages" else default
+
+    llm = _CapturingLLM()
+    llm.store = _Store()
+    log = GroupMessageLog(db_path=str(tmp_path / "group.db"))
+    history = ConversationHistory(db_path=str(tmp_path / "history.db"))
+    return AskCommand(llm, history, group_log=log), llm, log
+
+
+@pytest.mark.asyncio
+async def test_messages_posted_while_answering_are_seen_next_time(busy_room):
+    ask, llm, log = busy_room
+    capture = llm.chat_messages
+
+    async def slow_answer(messages, **kwargs):
+        if len(llm.calls) == 0:
+            await log.append("group-1", BOB, "I just sold my NVDA", message_ts=102)
+        return await capture(messages, **kwargs)
+
+    llm.chat_messages = slow_answer
+    await log.append("group-1", BOB, "old chatter", message_ts=100)
+    await log.append("group-1", ALICE, "price of AAPL?", message_ts=101)
+    await ask.execute(_ask_ctx("price of AAPL?", message_timestamp=101))
+    await log.append("group-1", ALICE, "what did he say?", message_ts=103)
+    await ask.execute(_ask_ctx("what did he say?", message_timestamp=103))
+
+    tail = llm.calls[1][-1]["content"]
+    assert "I just sold my NVDA" in tail
+    assert "old chatter" not in tail
+    assert tail.count("what did he say?") == 1
+
+
+@pytest.mark.asyncio
+async def test_message_posted_after_the_question_is_seen_but_not_followed(busy_room):
+    ask, llm, log = busy_room
+    await log.append("group-1", BOB, "earnings week", message_ts=100)
+    await log.append("group-1", ALICE, "when does NVDA report?", message_ts=101)
+    await log.append("group-1", BOB, "november 19", message_ts=102)
+
+    await ask.execute(_ask_ctx("when does NVDA report?", message_timestamp=101))
+
+    tail = llm.calls[0][-1]["content"]
+    assert "november 19" in tail
+    assert tail.count("when does NVDA report?") == 1
+    earlier = re.search(r"\[turn (g\d+);[^\]]*\] earnings week", tail).group(1)
+    assert f'follows="{earlier}"' in tail
+
+
+@pytest.mark.asyncio
+async def test_second_bot_sees_chatter_and_the_first_bots_answer(busy_room):
+    ask, llm, log = busy_room
+    await log.append("group-1", BOB, "tariffs are back", message_ts=100)
+    await log.append("group-1", ALICE, "@Sigil @Artaud thoughts?", message_ts=101)
+    await ask.execute(_ask_ctx("thoughts?", message_timestamp=101))
+    await ask.execute(_ask_ctx(
+        "thoughts?", message_timestamp=101, persist_user_turn=False,
+        bot=Bot(id=2, slug="artaud", display_name="Artaud"),
+    ))
+
+    tail = llm.calls[1][-1]["content"]
+    assert "tariffs are back" in tail
+    assert "] done" in tail  # Sigil's reply
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["research", "tool_bot"])
+async def test_model_that_runs_the_tools_sees_the_previous_exchange(tmp_path, mode):
+    writer = _CapturingLLM()
+    seen = []
+
+    async def think(question, *, context, **_kwargs):
+        seen.append(context)
+        return "notes"
+
+    tool_model = SimpleNamespace(status=lambda: {"ready": True}, think=think)
+    history = ConversationHistory(db_path=str(tmp_path / "h.db"))
+    ask = AskCommand(writer, history, llm_factory=SimpleNamespace(
+        get_writer=lambda _id: writer, get_deep_think=lambda _id: tool_model,
+        get_tool_bot=lambda _id: tool_model,
+    ))
+    bot = Bot(id=1, slug="sigil", display_name="Sigil", deep_think_mode=mode)
+    await history.append("group:group-1", "user", "price of NVDA?", bot_id=1)
+    await history.append("group:group-1", "assistant", "x" * 5000, bot_id=1)
+
+    await ask.execute(_ask_ctx("and when does it report?", bot=bot))
+
+    assert "price of NVDA?" in seen[0]
+    assert "x" * 700 not in seen[0]
+    assert seen[0].index("price of NVDA?") < seen[0].index("and when does it report?")
+
+
+def test_recent_turns_text_drops_replayed_image_bytes():
+    prior = [{"role": "user", "content": [
+        {"type": "text", "text": "look"},
+        {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}},
+    ]}]
+    assert _recent_turns_text(prior) == "user: look"
+
+
+def _chained(message, *causes):
+    """LLMError(message) raised from causes[0], raised from causes[1], ..."""
+    error = LLMError(message)
+    link = error
+    for cause in causes:
+        link.__cause__ = cause
+        link = cause
+    return error
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("error,shown", [
+    (_chained("LLM HTTP 502: user_2abcXYZ", LLMHTTPFailure(502, "")), None),
+    (_chained("Network error: Cannot connect to host 10.0.0.5:1234"), None),
+    (_chained("LLM network error: 10.0.0.5:1234",
+              LLMTransportFailure(""), OSError()), None),
+    (_chained("rejected the API key (401)", LLMHTTPFailure(401, "")), "(401)"),
+    (_chained("rate-limited (429)", LLMHTTPFailure(429, "")), "(429)"),
+    (_chained("hard timeout (75s)", asyncio.TimeoutError()), "hard timeout"),
+    (_chained("LLM network timeout",
+              LLMTransportFailure(""), asyncio.TimeoutError()), "network timeout"),
+])
+async def test_provider_error_details_stay_out_of_the_chat(error, shown):
+    ask = AskCommand(_ScriptedLLM(error), _NoopHistory())
+    result = await ask.execute(_ask_ctx("hello"))
+    assert not result.success
+    if shown:
+        assert shown in result.text
+    else:
+        assert result.text == (
+            "◇ I couldn't reach my model just now. Try again in a minute."
+        )
+
+
+@pytest.mark.asyncio
+async def test_every_portfolio_tool_the_model_is_offered_has_a_handler():
+    executor = _FakeExecutor()
+    ask = AskCommand(
+        _CapturingLLM(), _NoopHistory(), portfolio_executor=executor,
+        portfolio_journal=object(),
+    )
+    tools = ask._collect_tools()
+    names = [t["function"]["name"] for t in tools]
+    assert "portfolio_write_option" in names and "portfolio_close_option" in names
+    for name in names:
+        messages = []
+        await ask._execute_tool_call(
+            _calls(name)["tool_calls"][0], messages, _ask_ctx("x"), [], tools=tools,
+        )
+        assert "unknown tool" not in messages[0]["content"], name
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("message,wipes", [
+    ("!ask reset", True),
+    ("!ask clear history", True),
+    ("!ask forget", True),
+    ("@Sigil reset", True),
+    ("!ask forget about TSLA, how is AAPL?", False),
+    ("@Sigil forget it", False),
+    ("@Sigil forget", False),
+    ("@Sigil clear skies tomorrow you think?", False),
+])
+async def test_only_a_reset_command_wipes_history(tmp_path, message, wipes):
+    history = ConversationHistory(db_path=str(tmp_path / "h.db"))
+    await history.append("group:g", "user", "earlier question", bot_id=1)
+    ask = AskCommand(_CapturingLLM(), history)
+    dispatcher = CommandDispatcher(bot_name="Sigil", ask_command=ask)
+    dispatcher.register(ask)
+
+    result = await dispatcher.dispatch(
+        "+15551234123", message, group_id="g", mentioned="@" in message,
+        policy=ContextPolicy(id=None, kind="group", key="g", llm_intent=True),
+    )
+
+    assert result.text == (
+        "Cleared 1 conversation turn(s)." if wipes else "done"
+    )
+    kept = [t["content"] for t in await history.load("group:g")]
+    assert ("earlier question" in kept) is not wipes
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reply", [LLMError("down"), {"role": "assistant", "content": ""}])
+async def test_what_the_tool_model_did_is_reported_when_the_writer_fails(reply):
+    ctx = _ask_ctx("alert me when AAPL hits 200")
+    ctx.done_note = "Alert #1 set"
+    result = await AskCommand(_ScriptedLLM(reply), _NoopHistory()).execute(ctx)
+    assert result.success and "Alert #1 set" in result.text

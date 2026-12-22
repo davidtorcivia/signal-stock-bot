@@ -40,7 +40,7 @@
 <div class="page-head">
     <div>
         <h1>Media requests</h1>
-        <p class="page-sub">In the chosen groups the bot picks movie and TV requests out of messages, adds them to Radarr or Sonarr, and reacts: ⏳ requested, ✅ on the server, ❓ not found. Applies live.</p>
+        <p class="page-sub">In the chosen groups the bot picks movie and TV requests out of messages, adds them to Radarr or Sonarr, and reacts: 🔍 searching for another copy, ⏳ requested, ✅ on the server, ❓ not found. Applies live.</p>
     </div>
 </div>
 <div class="panel">
@@ -88,15 +88,80 @@
             Unreleased movies and unaired seasons skip checks until their release date (daily when there's no date).
         </p>
 
-        <label for="media_alert_recipient">Outage alert number</label>
+        <label for="media_alert_recipient">Alert number</label>
         <input type="text" name="media_alert_recipient" id="media_alert_recipient"
                value="{{ values.media_alert_recipient or '' }}" placeholder="+16785551234 (blank: no alerts)">
         <p class="muted" style="font-size: 12px;">
-            Gets one Signal DM when Radarr or Sonarr can't be reached. Requests hit by an outage get ⚠️ and retry each check.
+            Gets a Signal DM when Radarr or Sonarr can't be reached (requests get ⚠️ and retry each check), won't import a replacement, or Emby won't show a finished download.
         </p>
 
         {{ arr_fields('radarr', 'Radarr', 'http://host.docker.internal:7878') }}
         {{ arr_fields('sonarr', 'Sonarr', 'http://host.docker.internal:8989') }}
+
+        <h2 style="margin-top: 32px;">New versions and bad files</h2>
+        <label class="toggle">
+            <input type="checkbox" class="switch" name="media_versions_enabled" {% if values.media_versions_enabled %}checked{% endif %}>
+            <span class="t-text"><span>Swap files on request</span>
+                <span class="t-hint">Anyone in a request group can ask for another version ("Heat in 4K", "the director's cut") or report a corrupted one. The current file is replaced once the new one imports. Set a recycle bin in Radarr and Sonarr (Settings → Media Management), or the old file is deleted for good.</span></span>
+        </label>
+        <label class="toggle">
+            <input type="checkbox" class="switch" name="media_version_any_quality" {% if values.media_version_any_quality %}checked{% endif %}>
+            <span class="t-text"><span>Allow qualities outside the quality profile</span>
+                <span class="t-hint">Only when someone names a resolution, such as 4K on a 1080p profile.</span></span>
+        </label>
+
+        <h2 style="margin-top: 32px;">Emby</h2>
+        <p class="muted" style="font-size: 12px;">
+            Answers "is Heat on there?" and "what should I watch?", and rescans when a downloaded title isn't showing up.
+        </p>
+        <label for="emby_url">URL</label>
+        <input type="text" name="emby_url" id="emby_url"
+               value="{{ values.emby_url or '' }}" placeholder="http://host.docker.internal:8096">
+        <label for="emby_api_key">
+            API key
+            {% if keys_set.emby %}<span class="muted" style="text-transform: none; font-size: 11px;">(configured — leave blank to keep)</span>{% endif %}
+        </label>
+        <input type="password" name="emby_api_key" id="emby_api_key"
+               value="" placeholder="{{ '•••••••• (already set)' if keys_set.emby else 'Dashboard → Advanced → API Keys' }}">
+        <label for="emby_user_id">Browse as</label>
+        {% if emby_users is iterable and emby_users is not string %}
+            {% set cur = values.emby_user_id %}
+            <select name="emby_user_id" id="emby_user_id">
+                <option value="">Pick a user (search is off until you do)</option>
+                {% for u in emby_users %}
+                    <option value="{{ u.id }}" {% if cur == u.id %}selected{% endif %}>{{ u.name }}{% if u.admin %} (admin: sees every library){% endif %}</option>
+                {% endfor %}
+                {% if cur and cur not in emby_users|map(attribute='id')|list %}
+                    <option value="{{ cur }}" selected>User {{ cur[:8] }}… (not found on Emby)</option>
+                {% endif %}
+            </select>
+        {% else %}
+            <input type="hidden" name="emby_user_id" value="{{ values.emby_user_id or '' }}">
+            {% if emby_users %}<div class="error">Can't reach Emby: {{ emby_users }}</div>
+            {% else %}<p class="muted" style="font-size: 12px;">Save a URL and key to load users.</p>{% endif %}
+        {% endif %}
+        <p class="muted" style="font-size: 12px;">
+            Chats see the libraries and ratings this user can. A user made for the bot, limited to the shared libraries, is safest.
+        </p>
+
+        <label>Bots can search Emby in</label>
+        {% set seen_chats = chats|map(attribute='key')|list %}
+        <div class="chips wide">
+            {% for key in (values.media_search_contexts or [])|reject('in', seen_chats) %}
+                <label class="chip">
+                    <input type="checkbox" name="media_search_contexts" value="{{ key }}" checked>
+                    <span>{{ key[:16] ~ '…' }} (not seen)</span>
+                </label>
+            {% endfor %}
+            {% for c in chats %}
+                <label class="chip">
+                    <input type="checkbox" name="media_search_contexts" value="{{ c.key }}"
+                           {% if c.key in (values.media_search_contexts or []) %}checked{% endif %}>
+                    <span>{{ c.label or c.key[:16] ~ '…' }}{% if c.kind == 'dm' %} (DM){% endif %}</span>
+                </label>
+            {% endfor %}
+        </div>
+        <p class="muted" style="font-size: 12px;">Request groups can already. DMs appear here once they're set up on the Contexts page.</p>
 
         <div style="margin-top: 24px;">
             <button type="submit">Save</button>

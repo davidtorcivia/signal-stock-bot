@@ -4,6 +4,12 @@ services:
     image: bbernhard/signal-cli-rest-api:latest
     container_name: signal-api
     restart: unless-stopped
+    # Docker never rotates container logs unless told to.
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
     ports:
       # Loopback ONLY: the signal-cli REST API has no authentication —
       # bound to 0.0.0.0 it let anyone on the LAN send messages as the
@@ -16,13 +22,14 @@ services:
       - 8.8.8.8
     environment:
       - MODE=json-rpc
-      - LOG_LEVEL=debug
+      - LOG_LEVEL=info
       # Lossless copy of every envelope. The websocket fan-out uses an
       # unbuffered channel and drops an envelope that lands while the
       # previous one is still being written (lost media requests); this
       # POST is synchronous in the receive loop. The handler dedups the two.
-      # It sends no headers, so setting WEBHOOK_SECRET would 401 every POST.
-      - RECEIVE_WEBHOOK_URL=http://stock-bot:5000/webhook
+      # It can't send headers, so WEBHOOK_SECRET from .env goes in the URL:
+      # letters and digits only, or it arrives mangled and is rejected.
+      - RECEIVE_WEBHOOK_URL=http://stock-bot:5000/webhook?secret=${WEBHOOK_SECRET:-}
     volumes:
       - ./data/signal-cli:/home/.local/share/signal-cli
     networks:
@@ -39,6 +46,11 @@ services:
     build: .
     container_name: stock-bot
     restart: unless-stopped
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
     depends_on:
       signal-api:
         condition: service_healthy

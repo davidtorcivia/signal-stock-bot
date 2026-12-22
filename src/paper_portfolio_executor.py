@@ -3,7 +3,8 @@ Paper-portfolio execution layer.
 
 Wraps `PortfolioStore` with a quote-driven fill model:
   - Fetches the live quote from the existing `ProviderManager`.
-  - Rejects trades outside US equity regular hours (9:30-16:00 ET, M-F).
+  - Rejects trades outside US equity regular hours (9:30-16:00 ET, M-F,
+    minus NYSE holidays and early closes).
   - Computes fractional share quantity from a dollar amount when given.
   - Marks open positions to market for status / PnL output.
 
@@ -21,6 +22,7 @@ import time
 from typing import Optional, Union
 from zoneinfo import ZoneInfo
 
+from .contexts.oracles import _market_closes
 from .options_symbols import (
     friendly_name as occ_friendly_name,
     intrinsic_value as occ_intrinsic_value,
@@ -68,22 +70,22 @@ _MARKET_OPEN = dt.time(9, 30)
 _MARKET_CLOSE = dt.time(16, 0)
 
 
+def _session_close(day: dt.date) -> Optional[dt.time]:
+    """Closing time (ET) of `day`'s NYSE session: 16:00 normally, 13:00
+    before some holidays, None on a holiday. A calendar failure means the
+    normal close, so it can't stop trading altogether."""
+    try:
+        close = _market_closes(day.year).get(day)
+    except Exception as e:
+        logger.warning(f"NYSE calendar lookup failed: {e}")
+        return _MARKET_CLOSE
+    return close.astimezone(_ET).time() if close is not None else None
+
+
 def is_market_open(now: Optional[dt.datetime] = None) -> bool:
     """True iff `now` (default: real wall clock) lies within US equity
-    regular hours on a weekday. Federal holidays aren't tracked — the
-    quote provider effectively handles those by returning stale data,
-    but we don't try to be more strict than weekday + clock-hours.
-    """
-    if now is None:
-        now = dt.datetime.now(_ET)
-    elif now.tzinfo is None:
-        now = now.replace(tzinfo=_ET)
-    else:
-        now = now.astimezone(_ET)
-    if now.weekday() >= 5:  # 5 = Saturday, 6 = Sunday
-        return False
-    t = now.time()
-    return _MARKET_OPEN <= t < _MARKET_CLOSE
+    regular hours, holidays and early closes included."""
+    return market_closed_reason(now) is None
 
 
 # Bounds applied to LLM-supplied order inputs at the executor boundary.
@@ -109,6 +111,11 @@ _MAX_OPTION_POSITIONS_PER_CONTEXT = 200
 # determine intrinsic. LONG positions only: settling a SHORT at $0 is
 # its best case, not its worst, so those are left open instead.
 _SETTLEMENT_STALE_GRACE_SECONDS = 86400  # 24 hours
+# A sell-stop is taken for pre-split when the PREVIOUS close was already
+# this far under its trigger: with a tick every 5 minutes it would have
+# fired yesterday, so the gap must come from the price being restated.
+# 0.75 catches a 3:2 split under a stop set 10% below the price.
+_SPLIT_STOP_RATIO = 0.75
 
 
 def _order_to_view(order: Order) -> dict:
@@ -144,11 +151,14 @@ def market_closed_reason(now: Optional[dt.datetime] = None) -> Optional[str]:
         now = now.astimezone(_ET)
     if now.weekday() >= 5:
         return "market closed (weekend)"
+    close = _session_close(now.date())
+    if close is None:
+        return "market closed (holiday)"
     t = now.time()
     if t < _MARKET_OPEN:
         return f"market not open yet (opens 9:30 ET, now {t.strftime('%H:%M')} ET)"
-    if t >= _MARKET_CLOSE:
-        return f"market closed (after 16:00 ET, now {t.strftime('%H:%M')} ET)"
+    if t >= close:
+        return f"market closed (after {close.strftime('%H:%M')} ET, now {t.strftime('%H:%M')} ET)"
     return None
 
 
@@ -158,6 +168,86 @@ class PaperPortfolioExecutor:
     def __init__(self, store: PortfolioStore, provider_manager):
         self.store = store
         self.providers = provider_manager
+        # Stops and expired contracts held back because the ticker looks
+        # split. Remembered so each is logged once, not every tick.
+        self._held_for_split: set = set()
+
+    def _hold_for_split(self, key, message: str) -> None:
+        if key not in self._held_for_split:
+            self._held_for_split.add(key)
+            logger.error(message)
+
+    async def _split_since(self, symbol: str, ts: float) -> Optional[dt.date]:
+        """First split of `symbol` after the ET day of `ts`, or None.
+        Raises if the split history couldn't be read."""
+        since = dt.datetime.fromtimestamp(ts, tz=_ET).date()
+        splits = await self.providers.get_split_dates(symbol)
+        return next((d for d in splits if d > since), None)
+
+    async def _stop_predates_split(self, order: Order) -> bool:
+        """True if this triggered order is a share sell-stop whose trigger
+        is in pre-split dollars. Positions and orders aren't adjusted for
+        splits, so firing it would book a loss that never happened."""
+        if order.contract_symbol or order.side != SIDE_SELL or order.kind != KIND_STOP:
+            return False
+        try:
+            quote = await self.providers.get_quote(order.ticker)
+        except Exception:
+            return False
+        prev_close = getattr(quote, "prev_close", None)
+        if not prev_close or prev_close >= _SPLIT_STOP_RATIO * order.trigger_price:
+            return False
+        # The close alone can't tell: the stop may be newer than it, or the
+        # price fell while the market was shut and nobody was watching.
+        try:
+            split = await self._split_since(order.ticker, order.created_at)
+        except Exception as e:
+            logger.warning(
+                f"orders watcher: split lookup failed for {order.ticker} "
+                f"({e}); stop #{order.id} waits for the next tick"
+            )
+            return True
+        if split is None:
+            return False
+        self._hold_for_split(
+            order.id,
+            f"orders watcher: NOT firing stop #{order.id} on {order.ticker}: "
+            f"the stock split on {split}, after the order was placed, so its "
+            f"${order.trigger_price:.2f} trigger is in pre-split dollars. "
+            f"Positions and orders are not split-adjusted: correct "
+            f"both in the portfolio database, or cancel the order",
+        )
+        return True
+
+    async def _option_predates_split(self, op) -> bool:
+        """True if the underlying split after this contract was opened, so
+        its strike can't be compared with today's share price."""
+        key = (op.context_key, op.contract_symbol)
+        if key in self._held_for_split:
+            return True
+        trades = await self.store.list_option_trades(op.context_key, limit=5000)
+        opened = [t.ts for t in trades if t.contract_symbol == op.contract_symbol]
+        if not opened:
+            return False
+        try:
+            split = await self._split_since(op.underlying, min(opened))
+        except Exception as e:
+            logger.warning(
+                f"settle: split lookup failed for {op.underlying} ({e}); "
+                f"{op.contract_symbol} stays open until the next sweep"
+            )
+            return True
+        if split is None:
+            return False
+        self._hold_for_split(
+            key,
+            f"settle: NOT settling {op.contract_symbol} "
+            f"(ctx={op.context_key}): {op.underlying} split on {split}, "
+            f"after the contract was opened, so its strike is in pre-split "
+            f"dollars. It stays open until the portfolio is corrected in "
+            f"the database or reset",
+        )
+        return True
 
     async def _fetch_price(self, ticker: str) -> tuple[Optional[float], Optional[str]]:
         """Returns (price, error). Exactly one is None.
@@ -948,6 +1038,8 @@ class PaperPortfolioExecutor:
                 continue
             if not order.should_fire(price):
                 continue
+            if await self._stop_predates_split(order):
+                continue
             ok, note = await self._fire_order(order, price)
             if ok:
                 n_filled += 1
@@ -1633,6 +1725,8 @@ class PaperPortfolioExecutor:
             if spot is None:
                 stale_seconds = now - op.expiration
                 if stale_seconds > _SETTLEMENT_STALE_GRACE_SECONDS:
+                    if await self._option_predates_split(op):
+                        continue
                     logger.warning(
                         f"settle: underlying {op.underlying} unquotable "
                         f"and contract expired {stale_seconds/3600:.1f}h "
@@ -1647,6 +1741,8 @@ class PaperPortfolioExecutor:
                 else:
                     errors += 1
                     continue
+            elif await self._option_predates_split(op):
+                continue
             else:
                 intrinsic = occ_intrinsic_value(op.option_type, op.strike, spot)
                 reason = (
@@ -1701,6 +1797,7 @@ class PaperPortfolioExecutor:
                 "spot": spot,
                 "realized_pnl": result.get("realized_pnl") or 0.0,
                 "proceeds": result.get("proceeds") or 0.0,
+                "cost": result.get("cost") or 0.0,
                 "side": SHORT if is_short else LONG,
                 "collateral_released": result.get("collateral_released") or 0.0,
                 "force_settled": spot is None,

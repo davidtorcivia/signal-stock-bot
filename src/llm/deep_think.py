@@ -43,6 +43,7 @@ from ..bots.settings import (
     resolve_setting,
 )
 from ..cache import get_metrics
+from ..emby import LIBRARY_TOOL_NAME, dispatch_library_tool, library_tool_schemas
 from ..memory import dispatch_memory_tool, memory_tool_schemas
 from . import anthropic_backend
 from .client import _ensure_reasoning_content, _extract_cache_tokens
@@ -158,6 +159,7 @@ class DeepThinkClient:
         # aren't exposed and remember/recall/forget aren't dispatched.
         self.memory_store = None
         self.subject_resolver = None
+        self.media_library = None  # EmbyLibrary, late-bound the same way
         self.durable_tool_ledger = DurableToolLedger()
         # Rolling log for the admin dashboard. (ts, question, latency_ms,
         # model, tokens_in, tokens_out, ok, error_msg, user_tail, group_id,
@@ -358,6 +360,9 @@ class DeepThinkClient:
         the dashboard shows usage either way. Enforcement is gated on
         `caps_enabled` so admins can monitor before turning it on.
         """
+        # A capped caller never reaches _record_call_attempt, so without this
+        # yesterday's count would lock them out past midnight.
+        self._maybe_roll_day()
         if not cfg["caps_enabled"]:
             return None
         if cfg["user_daily_cap"] > 0:
@@ -610,6 +615,7 @@ class DeepThinkClient:
         if broker_should_be_exposed(self.mcp_manager, policy):
             schemas.extend(MCP_BROKER_TOOLS)
         schemas.extend(memory_tool_schemas(self.memory_store, policy))
+        schemas.extend(library_tool_schemas(getattr(self, "media_library", None), policy))
         # Match the writer's canonical ordering. Session restart order should
         # not rewrite an otherwise identical request prefix.
         schemas.sort(
@@ -708,10 +714,6 @@ class DeepThinkClient:
             execute=execute_call, attachments=attachments,
             source_key=source_key,
             durable_ledger=getattr(self, "durable_tool_ledger", None),
-            empty_response=(
-                f"({self._role_label} produced no final answer — the model "
-                "stopped while still reasoning)"
-            ),
             incomplete_fallback=(
                 f"({self._role_label} exhausted its {max_rounds}-round tool "
                 "budget without enough completed evidence for a safe answer)"
@@ -722,8 +724,14 @@ class DeepThinkClient:
             outcome.stop_reason, outcome.rounds, outcome.calls,
             outcome.parallel_batches,
         )
+        if caller_ctx is not None and outcome.done_note:
+            caller_ctx.done_note = outcome.done_note
+        content = outcome.content or outcome.done_note or (
+            f"({self._role_label} produced no final answer — the model "
+            "stopped while still reasoning)"
+        )
         return (
-            outcome.content, outcome.tool_history,
+            content, outcome.tool_history,
             outcome.tokens_in, outcome.tokens_out,
         )
 
@@ -842,6 +850,8 @@ class DeepThinkClient:
                     name=str(args.get("name") or ""),
                     arguments=args.get("arguments"),
                 )
+            elif name == LIBRARY_TOOL_NAME:
+                content = await dispatch_library_tool(self.media_library, args, caller_ctx)
             elif name in ("remember", "recall", "forget"):
                 if caller_ctx is None:
                     content = "(memory unavailable: no caller context)"
@@ -930,8 +940,12 @@ class DeepThinkClient:
         # Cap context to budget. Hard cut at the boundary so a runaway writer
         # stuffing the entire chat history can't push the deep model into a
         # 100k-token bill. Kept simple — char count, not tokens.
-        if context and len(context) > cfg["context_max_chars"]:
-            context = context[: cfg["context_max_chars"]] + "\n\n[…context truncated by budget…]"
+        # The end is kept: callers put memories, the reply target and the
+        # current message after the older room chatter.
+        budget = cfg["context_max_chars"]
+        if context and len(context) > budget:
+            kept = context[-budget:] if budget > 0 else ""
+            context = f"[…earlier context truncated by budget…]\n\n{kept}"
 
         # Same tool kit the writer has (filtered by the same policy), with
         # deep_think itself excluded so it can't recurse on itself.

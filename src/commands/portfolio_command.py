@@ -22,6 +22,7 @@ from ..database import hash_phone
 from ..paper_portfolio import PortfolioStore
 from ..paper_portfolio_executor import PaperPortfolioExecutor
 from .base import BaseCommand, CommandContext, CommandResult
+from .name_command import name_hint
 
 logger = logging.getLogger(__name__)
 
@@ -328,7 +329,6 @@ class PnlCommand(BaseCommand):
 
 class TipCommand(BaseCommand):
     name = "tip"
-    aliases = ["fund"]
     description = "Tip the bot cash for its paper portfolio."
     usage = "!tip <amount> [reason]"
     help_explanation = (
@@ -413,6 +413,7 @@ class TipCommand(BaseCommand):
             f"✓ {tipper_label} tipped {_fmt_dollars(amount)}{note_part}.\n"
             f"  Pot: {_fmt_dollars(result['cash_after'])}.\n"
             f"{remaining_part}"
+            f"{name_hint(ctx, tipper_label)}"
         )
 
 

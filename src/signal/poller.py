@@ -59,6 +59,8 @@ class SignalPoller:
         self.ready = ready
         self._thread: Optional[threading.Thread] = None
         self._task: Optional[concurrent.futures.Future] = None
+        # The loop only keeps weak references to running tasks.
+        self._handling: set[asyncio.Task] = set()
 
     def start(self):
         """Start the WebSocket listener."""
@@ -137,7 +139,11 @@ class SignalPoller:
                 
                 try:
                     data = json.loads(message)
-                    await self._handle_message(data)
+                    # Don't wait for the reply: a slow answer would hold up
+                    # everyone else's messages behind it.
+                    task = asyncio.create_task(self._handle_message(data))
+                    self._handling.add(task)
+                    task.add_done_callback(self._handling.discard)
                 except json.JSONDecodeError as e:
                     logger.debug(f"Failed to parse message: {e}")
                 except Exception as e:

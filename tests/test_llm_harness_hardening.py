@@ -184,6 +184,37 @@ def test_tool_call_ledger_detects_ids_and_argument_duplicates():
     assert "suppressed" in content
 
 
+def test_ledger_rereads_bot_state_after_a_mutation_but_not_after_a_search():
+    ledger = ToolCallLedger()
+
+    def record(name, arguments, content="fine"):
+        ledger.record(call_id="", name=name, arguments=arguments, content=content)
+
+    def cached(name, arguments):
+        return ledger.lookup(call_id="", name=name, arguments=arguments)[1]
+
+    record("portfolio_status", {}, "cash=10000")
+    record("bot__price", {"args": ["AAPL"]}, "200")
+    record("mcp__invoke", {"name": "web__search"})
+    assert cached("portfolio_status", {}) == "cash=10000"
+
+    record("portfolio_buy", {"ticker": "AAPL"}, "ERROR: no cash")
+    assert cached("portfolio_status", {}) == "cash=10000"
+
+    record("portfolio_buy", {"ticker": "MSFT"}, "bought")
+    assert cached("portfolio_status", {}) is None
+    assert cached("bot__price", {"args": ["AAPL"]}) == "200"
+    assert cached("portfolio_buy", {"ticker": "MSFT"}) == "bought"
+
+
+def test_ledger_lets_a_failed_call_run_again():
+    ledger = ToolCallLedger()
+    ledger.record(
+        call_id="one", name="bot__price", arguments={}, content="ERROR: timeout",
+    )
+    assert ledger.lookup(call_id="two", name="bot__price", arguments={}) == (None, None)
+
+
 @pytest.mark.asyncio
 async def test_writer_broker_invocation_is_idempotent_within_tool_loop():
     manager = _MCPManager([_tool("web", "search", "Search")])

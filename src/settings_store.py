@@ -5,9 +5,8 @@ Two layers of configuration:
   * Config.from_env — static bootstrap values (read once at startup)
   * SettingsStore — live-editable overrides written by the admin UI
 
-Settings that require a restart to take effect (provider API keys,
-new provider registrations) still live in .env. The admin UI surfaces
-them for convenience but marks them as "restart required".
+Settings that require a restart to take effect (provider API keys, admin
+numbers, the command prefix, the webhook secret) live in .env only.
 """
 
 import json
@@ -25,8 +24,6 @@ LIVE_KEYS = {
     "bot_name",
     "user_rate_limit",
     "max_message_length",
-    "admin_numbers",
-    "webhook_secret",
     # LLM (phase 2) — all live
     "llm_enabled",
     "llm_base_url",
@@ -109,17 +106,6 @@ _LEGACY_DEPRECATED_KEYS = {
     "daily_oracle_group_id",
 }
 
-# Keys the admin UI exposes but that require a process restart.
-RESTART_KEYS = {
-    "command_prefix",
-    "ALPHAVANTAGE_API_KEY",
-    "POLYGON_API_KEY",
-    "FINNHUB_API_KEY",
-    "TWELVEDATA_API_KEY",
-    "FRED_API_KEY",
-    "MASSIVE_PRO",
-}
-
 # Movie/TV request chat (media_requests.py) — live, edited on admin → Media
 # rather than the generic settings page.
 MEDIA_KEYS = {
@@ -133,13 +119,19 @@ MEDIA_KEYS = {
     "sonarr_api_key",
     "sonarr_quality_profile_id",
     "media_alert_recipient",
+    "media_versions_enabled",
+    "media_version_any_quality",
+    "emby_url",
+    "emby_api_key",
+    "emby_user_id",
+    "media_search_contexts",
 }
 
 # All keys that the admin UI is allowed to write. Anything else is rejected.
 # Written by `!admin claude mute`, not shown on the settings form (a stale
 # form save would otherwise undo a mute).
-COMMAND_KEYS = {"anthropic_alerts_muted_until"}
-ALLOWED_KEYS = LIVE_KEYS | RESTART_KEYS | MEDIA_KEYS | COMMAND_KEYS
+COMMAND_KEYS = {"anthropic_alerts_muted_until", "llm_history_turns_migrated"}
+ALLOWED_KEYS = LIVE_KEYS | MEDIA_KEYS | COMMAND_KEYS
 
 
 class SettingsStore:
@@ -297,6 +289,17 @@ class SettingsStore:
                 conn.execute("DELETE FROM admin_settings WHERE key = ?", (key,))
                 conn.commit()
             self._cache.pop(key, None)
+
+    def drop_unchosen_history_turns(self) -> None:
+        """Once per install: forget a stored llm_history_turns of 6.
+
+        The LLM page used to store that default on every save, when nothing
+        enforced it. A 6 saved from now on is kept."""
+        if self.get("llm_history_turns_migrated"):
+            return
+        if self.get("llm_history_turns") == 6:
+            self.delete("llm_history_turns")
+        self.set("llm_history_turns_migrated", True)
 
     def all(self) -> dict[str, Any]:
         with self._lock:

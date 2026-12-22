@@ -39,12 +39,26 @@ PERIOD_MAPPINGS = {
     "max": ("max", "1mo"),   # All time, monthly
 }
 
+# What to fetch, at the same interval, for a 200-bar average to exist at the
+# left edge of each chart. "max" has nothing earlier.
+EARLIER_BARS_PERIOD = {
+    "1d": "5d",
+    "5d": "1mo",
+    "1mo": "3mo",
+    "3mo": "2y",
+    "6mo": "2y",
+    "1y": "2y",
+    "ytd": "2y",
+    "5y": "10y",
+}
+
 
 @dataclass
 class ChartOptions:
     """Options for chart generation."""
     chart_type: str = "line"  # "line" or "candle"
     sma_periods: list[int] = field(default_factory=list)  # e.g., [20, 50, 200]
+    earlier_closes: list[float] = field(default_factory=list)  # Before the first bar, for the SMAs
     bollinger: bool = False   # Add Bollinger Bands
     rsi: bool = False         # Add RSI panel
     show_volume: bool = True
@@ -99,9 +113,29 @@ def create_dark_style():
     return style
 
 
+def _align(series: pd.Series, index: pd.DatetimeIndex) -> pd.Series:
+    """The latest value of `series` at each point of `index`.
+
+    A stock's daily bar is stamped midnight in New York and a coin's midnight
+    UTC, and some providers send no timezone, so the stamps never match as
+    they are. Daily and longer bars are matched on the date they show.
+    """
+    daily = pd.Series(index).diff().median() >= pd.Timedelta(hours=20)
+
+    def comparable(stamps: pd.DatetimeIndex) -> pd.DatetimeIndex:
+        if daily:
+            return stamps.tz_localize(None).normalize()
+        return stamps.tz_localize("UTC") if stamps.tz is None else stamps.tz_convert("UTC")
+
+    series = series.set_axis(comparable(series.index)).sort_index()
+    series = series[~series.index.duplicated(keep="last")]
+    aligned = series.reindex(comparable(index), method="ffill").bfill()
+    return aligned.set_axis(index)
+
+
 def calculate_sma(closes: pd.Series, period: int) -> pd.Series:
-    """Calculate Simple Moving Average."""
-    return closes.rolling(window=period, min_periods=1).mean()
+    """Calculate Simple Moving Average; empty until there are `period` closes."""
+    return closes.rolling(window=period).mean()
 
 
 def calculate_bollinger_bands(closes: pd.Series, period: int = 20, std_dev: float = 2.0):
@@ -114,15 +148,23 @@ def calculate_bollinger_bands(closes: pd.Series, period: int = 20, std_dev: floa
 
 
 def calculate_rsi(closes: pd.Series, period: int = 14) -> pd.Series:
-    """Calculate Relative Strength Index."""
+    """Relative Strength Index with Wilder's smoothing, matching !rsi.
+
+    The first `period` bars have no value yet and read as a neutral 50.
+    """
+    if len(closes) <= period:
+        return pd.Series(50.0, index=closes.index)
     delta = closes.diff()
-    gain = (delta.where(delta > 0, 0)).rolling(window=period, min_periods=1).mean()
-    loss = (-delta.where(delta < 0, 0)).rolling(window=period, min_periods=1).mean()
-    
-    # Avoid division by zero
-    rs = gain / loss.replace(0, np.inf)
-    rsi = 100 - (100 / (1 + rs))
-    return rsi.fillna(50)  # Default to neutral
+
+    def smooth(moves: pd.Series) -> pd.Series:
+        seeded = moves.copy()
+        seeded.iloc[:period] = np.nan
+        seeded.iloc[period] = moves.iloc[1:period + 1].mean()
+        return seeded.ewm(alpha=1 / period, adjust=False).mean()
+
+    # No losses gives infinity and so 100; no movement at all gives 0/0.
+    rs = smooth(delta.clip(lower=0)) / smooth(-delta.clip(upper=0))
+    return (100 - 100 / (1 + rs)).fillna(50)
 
 
 class ChartGenerator:
@@ -194,26 +236,41 @@ class ChartGenerator:
         df.set_index('Date', inplace=True)
         df.index = pd.DatetimeIndex(df.index)
         
+        # Against another symbol, draw everything as percent from the start:
+        # dollars and percent on two axes can't be compared.
+        comparing = bool(options.comparison_bars and options.comparison_symbol)
+        earlier_closes = pd.Series(options.earlier_closes, dtype=float)
+        if comparing:
+            base = df['Close'].iloc[0]
+            prices = ['Open', 'High', 'Low', 'Close']
+            df[prices] = (df[prices] / base - 1) * 100
+            earlier_closes = (earlier_closes / base - 1) * 100
+        
         # Build addplots for indicators
         addplots = []
+        overlays = []  # Lines drawn over the price
+        
+        def overlay(line: pd.Series, **style):
+            # Left to itself mplfinance may give a line its own scale, and then
+            # where it crosses the price means nothing.
+            addplots.append(mpf.make_addplot(line, secondary_y=False, **style))
+            overlays.append(line)
         
         # SMA overlays
+        closes = pd.Series([*earlier_closes, *df['Close']])
         for sma_period in options.sma_periods:
-            sma = calculate_sma(df['Close'], sma_period)
+            sma = calculate_sma(closes, sma_period).iloc[-len(df):].set_axis(df.index)
+            if sma.isna().all():  # mplfinance refuses an empty line
+                continue
             color = SMA_COLORS.get(sma_period, '#AAAAAA')
-            addplots.append(mpf.make_addplot(
-                sma,
-                color=color,
-                width=1.2,
-                label=f'SMA{sma_period}'
-            ))
+            overlay(sma, color=color, width=1.2, label=f'SMA{sma_period}')
         
         # Bollinger Bands
         if options.bollinger:
             bb_mid, bb_upper, bb_lower = calculate_bollinger_bands(df['Close'])
-            addplots.append(mpf.make_addplot(bb_upper, color='#666666', width=0.8, linestyle='--'))
-            addplots.append(mpf.make_addplot(bb_mid, color='#888888', width=0.8))
-            addplots.append(mpf.make_addplot(bb_lower, color='#666666', width=0.8, linestyle='--'))
+            overlay(bb_upper, color='#666666', width=0.8, linestyle='--')
+            overlay(bb_mid, color='#888888', width=0.8)
+            overlay(bb_lower, color='#666666', width=0.8, linestyle='--')
         
         # RSI panel
         panel_ratios = [4, 1]  # Price, Volume
@@ -233,34 +290,22 @@ class ChartGenerator:
             addplots.append(mpf.make_addplot(rsi_30, panel=2, color='#69F0AE', width=0.5, linestyle='--'))
             panel_ratios = [4, 1, 1.5]  # Price, Volume, RSI
         
-        # Comparison symbol overlay (normalized percent returns)
-        if options.comparison_bars and options.comparison_symbol:
-            comp_df = pd.DataFrame([
-                {'Date': bar.timestamp, 'Close': bar.close}
-                for bar in options.comparison_bars
-            ])
-            comp_df.set_index('Date', inplace=True)
-            comp_df.index = pd.DatetimeIndex(comp_df.index)
-            
-            # Align to main dataframe dates. `reindex(method='ffill')` is
-            # deprecated in pandas 2.1+; the two-step form (reindex, then
-            # ffill) is the supported replacement and works on both 2.0
-            # and newer.
-            comp_df = comp_df.reindex(df.index).ffill()
-            
-            # Normalize both to percent return from start
-            main_normalized = (df['Close'] / df['Close'].iloc[0] - 1) * 100
-            comp_normalized = (comp_df['Close'] / comp_df['Close'].iloc[0] - 1) * 100
-            
-            # Add comparison as secondary y-axis with bright color
-            addplots.append(mpf.make_addplot(
-                comp_normalized,
+        # Comparison symbol overlay
+        if comparing:
+            comp_closes = _align(
+                pd.Series(
+                    [bar.close for bar in options.comparison_bars],
+                    index=pd.DatetimeIndex([bar.timestamp for bar in options.comparison_bars]),
+                ),
+                df.index,
+            )
+            overlay(
+                (comp_closes / comp_closes.iloc[0] - 1) * 100,
                 color='#00E5FF',  # Cyan
                 width=1.5,
                 linestyle='--',
-                secondary_y=True,
-                ylabel=f'{options.comparison_symbol} %',
-            ))
+                label=options.comparison_symbol,
+            )
         
         # Build title (will be placed above chart)
         title = self._build_title(
@@ -289,7 +334,9 @@ class ChartGenerator:
             'scale_padding': {'left': 0.1, 'right': 0.8, 'top': 0.8, 'bottom': 0.5},
         }
         
-        if options.y_label:
+        if comparing:
+            plot_kwargs['ylabel'] = "% change"
+        elif options.y_label:
             plot_kwargs['ylabel'] = options.y_label
             
         if options.line_color:
@@ -311,6 +358,13 @@ class ChartGenerator:
         
         if addplots:
             plot_kwargs['addplot'] = addplots
+        
+        if overlays:
+            # mplfinance fits the axis to the price alone
+            low = min(df['Low'].min(), *(line.min() for line in overlays))
+            high = max(df['High'].max(), *(line.max() for line in overlays))
+            pad = (high - low) * 0.05 or 1
+            plot_kwargs['ylim'] = (low - pad, high + pad)
         
         if options.rsi:
             plot_kwargs['panel_ratios'] = panel_ratios

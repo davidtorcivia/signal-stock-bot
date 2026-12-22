@@ -30,6 +30,7 @@ import pytest
 
 from src.bots.models import Bot
 from src.contexts.policy import ContextPolicy
+from src.group_log import GroupMessageLog
 from src.llm.reactor import EmojiReactor
 from src.settings_store import SettingsStore
 
@@ -216,6 +217,48 @@ async def test_hourly_budget_blocks_reaction(store):
     ])
 
     await _fire(reactor)
+    signal.send_reaction.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_spent_budget_skips_the_model_call(store):
+    """No reaction can land, so there is nothing to pay the model for."""
+    store.set("reactor_hourly_budget", "1")
+    reactor, llm, signal = _reactor(store, tool_calls=[_react_call("🔥")])
+    reactor._recent[("group:abc", 1)] = deque([(time.time(), "A", "x", "😬", None)])
+
+    await _fire(reactor)
+    llm.chat_messages.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_spent_budget_still_reaches_should_respond(store):
+    store.set("reactor_hourly_budget", "1")
+    store.set("natural_response_enabled", "1")
+    store.set("natural_response_cooldown", "0")
+    reactor, llm, signal = _reactor(store, tool_calls=[_respond_call()])
+    reactor.implicit_response_handler = AsyncMock()
+    reactor._recent[("group:abc", 1)] = deque([(time.time(), "A", "x", "😬", None)])
+
+    await _fire(reactor, policy=_policy(natural_response=True))
+    assert _tool_names(llm) == ["should_respond"]
+    reactor.implicit_response_handler.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_budget_spent_during_the_model_call_blocks_reaction(store):
+    store.set("reactor_hourly_budget", "1")
+    reactor, llm, signal = _reactor(store)
+
+    async def answer(*_a, **_kw):
+        reactor._recent[("group:abc", 1)] = deque(
+            [(time.time(), "A", "x", "😬", None)],
+        )
+        return {"content": "", "tool_calls": [_react_call("🔥")]}
+
+    llm.chat_messages = AsyncMock(side_effect=answer)
+    await _fire(reactor)
+    llm.chat_messages.assert_awaited_once()
     signal.send_reaction.assert_not_called()
 
 
@@ -532,3 +575,26 @@ async def test_unregistered_skip_reason_still_aggregates(tmp_path):
     assert r["skipped_some_future_reason"] == 1
     # Known reasons are still pre-seeded to zero for the dashboard.
     assert r["skipped_budget"] == 0
+
+
+@pytest.mark.asyncio
+async def test_reactor_sees_a_message_posted_after_the_one_it_judges(store, tmp_path):
+    store.set("natural_response_enabled", "1")
+    store.set("natural_response_cooldown", "0")
+    reactor, llm, _ = _reactor(store, tool_calls=[_respond_call()])
+    log = GroupMessageLog(db_path=str(tmp_path / "group.db"))
+    reactor.group_log = log
+    reactor.implicit_response_handler = AsyncMock()
+    await log.append("group:abc", "+1", "when does NVDA report?", message_ts=1700000000)
+    await log.append("group:abc", "+2", "november 19", message_ts=1700000001)
+
+    await _fire(
+        reactor, message="when does NVDA report?",
+        policy=_policy(natural_response=True),
+    )
+
+    seen = llm.chat_messages.await_args.args[0][-1]["content"]
+    assert "november 19" in seen
+    assert seen.count("when does NVDA report?") == 1
+    passed = reactor.implicit_response_handler.await_args.kwargs
+    assert passed["target_timestamp"] == 1700000000

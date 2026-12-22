@@ -101,3 +101,44 @@ async def test_update_preserves_fields(registry):
     assert p3.label == "Renamed"
     assert p3.transcript_logging_enabled is True
     assert p3.history_turns_override == 8
+
+
+@pytest.mark.asyncio
+async def test_new_group_starts_from_the_group_default(registry):
+    await registry._ensure_initialized()
+    default = await registry.get_by_key("default:group")
+    default.command_mode = MODE_ALLOW_LIST
+    default.commands = ["price"]
+    default.reactor_enabled = False
+    default.system_prompt = "Be brief."
+    default.default_bot_id = 2
+    default.history_turns_override = 0
+    default.bot_prompts = {2: "Be briefer."}
+    default.transcript_logging_enabled = True
+    await registry.upsert(default)
+
+    p = await registry.resolve("new-group", "+1")
+    assert (p.kind, p.key, p.label) == ("group", "new-group", "")
+    assert p.command_mode == MODE_ALLOW_LIST and p.commands == ["price"]
+    assert p.reactor_enabled is False
+    assert p.system_prompt == "Be brief."
+    assert p.default_bot_id == 2 and p.bot_prompts == {2: "Be briefer."}
+    assert p.history_turns_override == 0
+    # Recording a chat has to be chosen for that chat.
+    assert p.transcript_logging_enabled is False
+
+
+@pytest.mark.asyncio
+async def test_new_group_ignores_an_old_default_nobody_edited(registry):
+    """Early versions seeded default:group with every MCP server allowed."""
+    import aiosqlite
+
+    await registry._ensure_initialized()
+    async with aiosqlite.connect(registry.db_path) as db:
+        await db.execute(
+            "UPDATE contexts SET mcp_mode = 'allow_all' WHERE key = 'default:group'"
+        )
+        await db.commit()
+    p = await registry.resolve("new-group", "+1")
+    assert p.kind == "group"
+    assert p.allows_mcp("any-running-server") is False

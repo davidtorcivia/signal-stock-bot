@@ -55,7 +55,7 @@ class FakeArr(Arr):
         return [{"seasonNumber": e["seasonNumber"], "dateAdded": iso(NOW - 400 * DAY)}
                 for e in self.eps.get(series_id, []) if e.get("hasFile")]
 
-    async def add(self, found, seasons):
+    async def add(self, found, seasons, search=True):
         await asyncio.sleep(0)
         item = {**found, "id": 100 + len(self.added), "hasFile": False}
         found["id"] = item["id"]  # later lookups see it in the library
@@ -76,7 +76,7 @@ class FakeLLM:
 
     async def chat_messages(self, **kw):
         self.calls += 1
-        if kw.get("purpose") == "media_reply":
+        if kw.get("purpose") in ("media_reply", "media_suggest"):
             return {"content": ""}  # no paraphrase: the template goes out
         return {"content": json.dumps(self.reply)}
 
@@ -295,6 +295,7 @@ async def test_dispatcher_hands_off_before_reactor():
 
     d = CommandDispatcher.__new__(CommandDispatcher)
     d.media_requests, d.signal_pool, d.signal_handler = MR(), None, "H"
+    d.media_taken = []
     d.prefix, d.context_registry, d.max_message_length = "!", None, 4000
     d.reactor = SimpleNamespace(maybe_react=lambda **kw: calls.append("reactor"))
     d._refresh_live_settings = lambda: None
@@ -304,13 +305,53 @@ async def test_dispatcher_hands_off_before_reactor():
 
     assert await d.dispatch(sender="u", message="dune pls", group_id="g1", target_timestamp=5) is None
     await asyncio.sleep(0)
-    assert calls == [("H", "u", "dune pls", "g1", 5)]
+    assert calls == [("H", "u", "dune pls", "g1", 5, None)]
 
     # Rate-limited senders don't reach the request handler.
     allowed[0] = False
     result = await d.dispatch(sender="u", message="more", group_id="g1", target_timestamp=6)
     await asyncio.sleep(0)
     assert result is not None and "Slow down" in result.text and len(calls) == 1
+
+
+async def test_request_addressed_to_the_bot_still_reaches_media():
+    from src.commands.dispatcher import CommandDispatcher
+    calls = []
+
+    class MR:
+        claimed = True
+
+        def handles(self, g): return g == "g1"
+        async def claims(self, *a, bot_answers): return self.claimed
+        async def handle(self, *a): calls.append(a)
+
+    d = CommandDispatcher.__new__(CommandDispatcher)
+    d.media_requests, d.signal_pool, d.signal_handler = MR(), None, "H"
+    d.media_taken = []
+    d.prefix, d.context_registry, d.max_message_length = "!", None, 4000
+    d.reactor = d.group_log = d.settings_store = None
+    d._refresh_live_settings = lambda: None
+    d._rate_limiter = SimpleNamespace(check=lambda s: (True, 0))
+    said = dict(sender="u", message="get it in 4k", group_id="g1", mentioned=True,
+                target_timestamp=5, quote_text="Heat has been on the server")
+    assert await d.dispatch(**said) is None
+    await asyncio.sleep(0)
+    assert calls == [("H", "u", "get it in 4k", "g1", 5, "Heat has been on the server")]
+
+    class ReachedBot(Exception):
+        pass
+
+    def reached():
+        raise ReachedBot
+    MR.claimed = False
+    from src.commands import dispatcher
+    real, dispatcher.get_metrics = dispatcher.get_metrics, reached
+    try:
+        with pytest.raises(ReachedBot):  # past the hand-off, on to the bot
+            await d.dispatch(**said)
+    finally:
+        dispatcher.get_metrics = real
+    assert len(calls) == 1
 
 
 async def test_replies_are_paraphrased_but_keep_facts(tmp_path):
@@ -441,7 +482,7 @@ async def test_rerequest_of_monitored_missing_title_searches_again(tmp_path):
 
 async def test_string_season_numbers_are_kept(tmp_path):
     mr, _ = make(tmp_path, {"requests": [{"title": "Severance", "type": "tv", "seasons": ["2", 3, "x"]}]})
-    assert (await mr._extract("severance s2 and 3"))[0]["seasons"] == [2, 3]
+    assert (await mr._extract("severance s2 and 3"))["requests"][0]["seasons"] == [2, 3]
 
 
 def test_media_form_is_all_or_nothing():

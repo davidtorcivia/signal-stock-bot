@@ -6,8 +6,8 @@ otherwise refers to users by the last four digits of their phone (e.g.
 `...4137`), which is privacy-respectful but reads as noise to the LLM and
 makes group-thread playback hard to follow.
 
-Names are admin-curated: the registry only exposes set/get/list — there's
-no auto-discovery from Signal profile data.
+People set their own with !name; admins can set anyone's on the Users page.
+There's no auto-discovery from Signal profile data.
 
 Hash-keyed (not phone-keyed) so the table never holds PII directly. The
 hash function matches the one in `database.py` (sha256 of the phone).
@@ -113,6 +113,16 @@ class NameRegistry:
         self._cache = {r[0]: r[1] for r in rows}
         self._cache_loaded = True
 
+    def same_person(self, user_hash: str) -> list[str]:
+        """Every hash registered under this one's name, oldest first."""
+        name = (self._cache.get(user_hash) or "").lower()
+        if not name:
+            return [user_hash]
+        return [h for h, n in self._cache.items() if (n or "").lower() == name]
+
+    def is_taken(self, name: str) -> bool:
+        return name.lower() in {(n or "").lower() for n in self._cache.values()}
+
     def canonical_hash(self, user_hash: str) -> str:
         """Collapse one person's several hashes onto their oldest one.
 
@@ -122,13 +132,7 @@ class NameRegistry:
         land on a single key. Cache-only; the cache is loaded ORDER BY
         updated_at, so the first name match is the oldest registration.
         """
-        name = (self._cache.get(user_hash) or "").lower()
-        if not name:
-            return user_hash
-        for h, n in self._cache.items():
-            if (n or "").lower() == name:
-                return h
-        return user_hash
+        return self.same_person(user_hash)[0]
 
     @staticmethod
     def _resolve_hash(*, user_hash: Optional[str], phone: Optional[str]) -> Optional[str]:

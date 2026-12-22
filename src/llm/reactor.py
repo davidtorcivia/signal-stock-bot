@@ -37,7 +37,7 @@ from ..bots.settings import (
 )
 from ..cache import get_metrics
 from ..enrichment.links import URL_RE
-from ..group_log import BOT_SENDER
+from ..group_log import BOT_SENDER, recent_around
 
 
 # How many recent reactions to retain per group for the writing LLM to
@@ -251,20 +251,36 @@ _HUSH_STRONG = re.compile(
     r"go away|nobody asked)\b",
     re.I,
 )
-# Words that mean "be quiet" only in a short message: "sigil, pause" yes,
-# "sigil what happens when trading is paused" no.
+# Words that mean "be quiet" only when they are the whole message, give or
+# take a bot's name: "sigil, pause" yes, "my stop got hit" no.
 _HUSH_WEAK = re.compile(
-    r"\b(pause|time ?out|hush|shush|quiet|mute|enough|stop|silence|sleep)\b",
-    re.I,
+    r"(?:(?:please|ok|okay|just|that'?s|be|hey|hi|yo|and|guys|go to) )*"
+    r"(?:pause|time ?out|hush|shush|quiet|mute|enough|"
+    r"stop(?: reacting| posting)?|silence|sleep)"
+    r"(?: (?:now|it|please|already|down|yourself|guys))*"
 )
+_MENTION_TOKEN = re.compile(r"\[@mention[^\]]*\]")
 
 
-def is_hush(text: str) -> bool:
+def _bare_words(text: str) -> str:
+    text = text.lower().replace("\u2019", "'")
+    return " ".join(re.sub(r"[^\w\s']", " ", text).split())
+
+
+def is_hush(text: str, names=(), is_command: bool = False) -> bool:
+    """`names` are what the bots go by. In a command ("!alert AAPL stop")
+    only the unmistakable phrases count."""
     if "?" in text:
         return False
     if _HUSH_STRONG.search(text):
         return True
-    return len(text.split()) <= 4 and bool(_HUSH_WEAK.search(text))
+    if is_command:
+        return False
+    words = _bare_words(text)
+    for name in sorted({_bare_words(n) for n in names} | {"bot"}, key=len, reverse=True):
+        if name:
+            words = re.sub(rf"\b{re.escape(name)}\b", " ", words)
+    return bool(_HUSH_WEAK.fullmatch(" ".join(words.split())))
 
 
 # Multi-bot chats: chat lines carry the author bot's name, so a follow-up
@@ -669,9 +685,9 @@ class EmojiReactor:
         """Return a short human-readable reason when this (group, bot) has
         spent its reaction budget, else None.
 
-        Enforced AFTER the LLM decides, which is the point: the model's
-        judgement ranks candidates, the budget rations how many of them
-        actually land. Counts real sent reactions only — `_recent` is
+        Checked before the LLM call, which a spent budget makes pointless,
+        and again after it, since another reaction may have landed while
+        the model was thinking. Counts real sent reactions only — `_recent` is
         appended just once Signal has accepted the reaction.
 
         In-memory, so the budget resets on process restart. That's a
@@ -812,14 +828,15 @@ class EmojiReactor:
         ctx_count: int,
         bot_floor_at: Optional[float] = None,
         has_audio: bool = False,
+        target_timestamp: Optional[int] = None,
     ) -> str:
         sender_label = self._sender_label(sender)
         ctx_lines: list[str] = []
         if self.group_log is not None and ctx_count > 0:
             try:
-                msgs = await self.group_log.recent(
-                    group_id, limit=ctx_count, exclude_last=1,
-                    floor_at=bot_floor_at,
+                msgs = await recent_around(
+                    self.group_log, group_id, ctx_count, target_timestamp,
+                    bot_floor_at,
                 )
                 for m in msgs:
                     label = self._sender_label(m["sender"], m.get("bot_id"))
@@ -875,6 +892,7 @@ class EmojiReactor:
         candidate_bots: Optional[list] = None,
         inbound_images: Optional[list[dict]] = None,
         inbound_audio: Optional[list[dict]] = None,
+        is_command: bool = False,
     ) -> None:
         """Background task. Logs and swallows every error.
 
@@ -884,8 +902,8 @@ class EmojiReactor:
         should_respond (else the user gets two replies) and emoji_react
         (else the bot decorates a message it is simultaneously answering).
 
-        The three cheap emoji gates — `bot_will_reply`, `min_length`, and
-        the sender/group cooldowns — suppress the emoji_react tool rather
+        The cheap emoji gates — `bot_will_reply`, `min_length`, the
+        sender/group cooldowns, a hush, and a spent budget — suppress the emoji_react tool rather
         than abandoning the call, because should_respond rides on the same
         LLM request and has its own, independent gating. Returning early here would silently couple them: a raised
         emoji cooldown would throttle spontaneous replies, and since
@@ -928,7 +946,14 @@ class EmojiReactor:
                 self._latest_msg.get(group_id, 0), target_timestamp,
             )
 
-            if is_hush(text):
+            names = {
+                n for b in [bot, *(candidate_bots or [])] if b is not None
+                for n in b.alias_set()
+            }
+            # In a message meant for the bot, a tapped mention is its name,
+            # whatever the account's profile is called.
+            hush_text = _MENTION_TOKEN.sub(" ", text) if bot_will_reply else text
+            if is_hush(hush_text, names, is_command):
                 await self._handle_hush(
                     sender, group_id, target_timestamp,
                     bot, candidate_bots, bot_will_reply,
@@ -940,7 +965,7 @@ class EmojiReactor:
                     if not self.is_hushed(group_id, getattr(b, "id", None))
                 ]
 
-            # The three cheap emoji gates. Each records WHY emoji_react is
+            # The cheap emoji gates. Each records WHY emoji_react is
             # off the table without deciding on its own that the whole call
             # is pointless — see the docstring. First match wins; the order
             # runs most-definitive first.
@@ -968,6 +993,8 @@ class EmojiReactor:
                 emoji_skip_reason = "cooldown"
             elif self.is_hushed(group_id, bot_id_for_scope):
                 emoji_skip_reason = "hushed"
+            elif self._budget_exceeded(group_id, cfg, bot_id=bot_id_for_scope):
+                emoji_skip_reason = "budget"
             offer_emoji = emoji_skip_reason is None
 
             # Per-context prompt override wins over the global reactor prompt
@@ -1065,6 +1092,7 @@ class EmojiReactor:
                 sender, text, group_id, cfg["context_messages"],
                 bot_floor_at=bot_floor_at,
                 has_audio=bool(inbound_audio),
+                target_timestamp=target_timestamp,
             )
 
             messages = [
@@ -1339,9 +1367,9 @@ class EmojiReactor:
                             policy=policy,
                             reason=respond_reason,
                             bot_override=responder_bot,
+                            target_timestamp=target_timestamp,
                             inbound_images=inbound_images,
                             inbound_audio=inbound_audio,
-                            target_timestamp=target_timestamp,
                         )
                     except Exception as e:
                         logger.exception(

@@ -13,7 +13,9 @@ Two judgment paths:
      truthful (an honestly-undecidable claim isn't a wrong one).
 
 Errors during a single prediction's resolution don't kill the worker —
-the row stays `pending` and we'll retry on the next sweep.
+the row stays `pending` and is retried: on the next sweep for a missing
+quote, an hour later for an LLM judgement. One that still can't be judged
+two days after its deadline is marked `expired` and the chat is told.
 """
 
 from __future__ import annotations
@@ -21,9 +23,11 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import time
 from typing import Optional
 
 from .commands.base import CommandContext
+from .commands.predict_command import live_label
 from .contexts.policy import ContextPolicy, MODE_ALLOW_ALL, MODE_ALLOW_LIST
 from .llm.mcp_broker import (
     MCP_BROKER_TOOLS,
@@ -60,6 +64,16 @@ _RESEARCH_COMMANDS = [
 # can't do real research; too many and one stuck prediction starves the
 # sweep. 6 is enough for "fetch news → fetch price → judge".
 _MAX_RESOLVER_ROUNDS = 6
+
+
+# An LLM judgement can cost _MAX_RESOLVER_ROUNDS calls, so a row that got
+# no verdict waits this long rather than being asked again every sweep.
+_LLM_RETRY_SECONDS = 3600
+
+# Give up on a row only when BOTH hold. Age alone would expire good
+# predictions on the first throttled quote after a long downtime.
+_GIVE_UP_AFTER_SECONDS = 48 * 3600
+_GIVE_UP_MIN_MISSES = 8
 
 
 _LLM_VERDICT_PROMPT_NO_TOOLS = """\
@@ -131,8 +145,10 @@ class PredictionResolver:
         bot_phone: str = "",
         interval_seconds: int = 900,  # 15 min
         bot_registry=None,
+        name_registry=None,
     ):
         self.store = store
+        self.name_registry = name_registry
         self.providers = provider_manager
         # Prefer the pool — per-bot phone routing — but accept a bare
         # handler for tests and legacy single-bot wiring. When both are
@@ -162,6 +178,12 @@ class PredictionResolver:
         # default-for-kind today; per-context pinning can be wired in
         # later by passing the context_registry.
         self.bot_registry = bot_registry
+        # In memory on purpose: a restart only postpones giving up.
+        self._misses: dict[int, int] = {}
+        self._last_judged: dict[int, float] = {}
+
+    def _label(self, pred: Prediction) -> str:
+        return live_label(self.name_registry, pred.user_hash, pred.user_label)
 
     async def run_forever(self) -> None:
         logger.info(
@@ -190,7 +212,11 @@ class PredictionResolver:
              rate-limits bursts and 20 verdict messages in a row would
              feel spammy anyway.
         """
-        due = await self.store.list_due()
+        now = time.time()
+        due = [
+            p for p in await self.store.list_due()
+            if now - self._last_judged.get(p.id, 0.0) >= _LLM_RETRY_SECONDS
+        ]
         if not due:
             return 0
 
@@ -227,7 +253,10 @@ class PredictionResolver:
                 )
                 continue
             if outcome is None:
+                await self._give_up_if_hopeless(pred)
                 continue
+            self._misses.pop(pred.id, None)
+            self._last_judged.pop(pred.id, None)
             verdict, note = outcome
             await self._post_resolution(pred, verdict, note)
             handled += 1
@@ -235,6 +264,28 @@ class PredictionResolver:
         if handled:
             logger.info(f"Resolver: handled {handled}/{len(due)} due predictions")
         return handled
+
+    def _miss(self, pred: Prediction) -> None:
+        """Count a try that couldn't judge `pred`. Not used when the LLM is
+        down or not set up, or an outage would expire everything due."""
+        self._misses[pred.id] = self._misses.get(pred.id, 0) + 1
+
+    async def _give_up_if_hopeless(self, pred: Prediction) -> None:
+        if (
+            self._misses.get(pred.id, 0) < _GIVE_UP_MIN_MISSES
+            or time.time() - pred.deadline_utc < _GIVE_UP_AFTER_SECONDS
+        ):
+            return
+        self._misses.pop(pred.id, None)
+        self._last_judged.pop(pred.id, None)
+        if await self.store.expire(pred.id, note="could not be judged"):
+            logger.warning(f"Resolver: gave up on #{pred.id} ({pred.claim!r})")
+            await self._post(
+                pred,
+                f"⏰ Prediction #{pred.id} by {self._label(pred)} couldn't be "
+                f"judged, so it's closed and won't count:\n"
+                f"  \"{pred.claim}\"",
+            )
 
     async def _safe_quote(self, ticker: str) -> Optional[float]:
         try:
@@ -259,7 +310,7 @@ class PredictionResolver:
     ) -> Optional[tuple[str, str]]:
         price = quotes.get(pred.ticker or "")
         if price is None:
-            return None  # quote fetch failed — retry next sweep
+            return self._miss(pred)  # quote fetch failed — retry next sweep
 
         threshold = pred.threshold or 0.0
         if pred.direction == "above":
@@ -267,7 +318,7 @@ class PredictionResolver:
         elif pred.direction == "below":
             hit = price < threshold
         else:
-            return None
+            return self._miss(pred)
         verdict = VERDICT_RIGHT if hit else VERDICT_WRONG
         note = (
             f"{pred.ticker} at ${price:.2f}; threshold ${threshold:.2f} "
@@ -286,6 +337,7 @@ class PredictionResolver:
                 return None
         except Exception:
             return None
+        self._last_judged[pred.id] = time.time()
 
         # Two paths: tool-enabled research loop (preferred) or vanilla
         # zero-shot judgment (fallback when bot_tools/mcp aren't wired).
@@ -296,7 +348,7 @@ class PredictionResolver:
 
         user_content = (
             f"Prediction: \"{pred.claim}\"\n"
-            f"Made by [{pred.user_label}]\n"
+            f"Made by [{self._label(pred)}]\n"
             f"Deadline (now passed): "
             f"{_iso(pred.deadline_utc)}\n\n"
             f"Judge it now."
@@ -330,7 +382,7 @@ class PredictionResolver:
                 f"Resolver: couldn't parse verdict for #{pred.id} from "
                 f"{msg.get('content')!r}"
             )
-            return None
+            return self._miss(pred)
         await self.store.resolve(pred.id, verdict=verdict, note=note)
         return verdict, note
 
@@ -423,7 +475,7 @@ class PredictionResolver:
                         f"Resolver: couldn't parse verdict for #{pred.id} "
                         f"from {(assistant_msg.get('content') or '')[:200]!r}"
                     )
-                    return None
+                    return self._miss(pred)
                 await self.store.resolve(pred.id, verdict=verdict, note=note)
                 return verdict, note
 
@@ -437,7 +489,7 @@ class PredictionResolver:
             f"Resolver: hit tool-round cap ({_MAX_RESOLVER_ROUNDS}) "
             f"on #{pred.id} without verdict; leaving pending"
         )
-        return None
+        return self._miss(pred)
 
     def _collect_resolver_tools(self, policy: ContextPolicy) -> list[dict]:
         out: list[dict] = []
@@ -533,16 +585,19 @@ class PredictionResolver:
         if record["accuracy"] is not None and (record["right"] + record["wrong"]):
             judged = record["right"] + record["wrong"]
             record_str = (
-                f"\n  {pred.user_label}'s record: {record['right']}/{judged} "
+                f"\n  {self._label(pred)}'s record: {record['right']}/{judged} "
                 f"({int(record['accuracy'] * 100)}%)"
             )
         emoji = VERDICT_EMOJI.get(verdict, "•")
         text = (
-            f"⏰ Prediction #{pred.id} by {pred.user_label} is in:\n"
+            f"⏰ Prediction #{pred.id} by {self._label(pred)} is in:\n"
             f"  \"{pred.claim}\"\n\n"
             f"  {emoji} {verdict.upper()}{f' — {note}' if note else ''}"
             f"{record_str}"
         )
+        await self._post(pred, text)
+
+    async def _post(self, pred: Prediction, text: str) -> None:
         # Route the verdict post through the bot that judged it, so
         # multi-phone installs reply from the right number. Falls back
         # to the legacy single handler when no pool is wired.
@@ -563,7 +618,7 @@ class PredictionResolver:
                 # resolved status.
                 logger.info(
                     f"Resolver: #{pred.id} resolved in DM context "
-                    f"(no auto-post): {verdict} — {note}"
+                    f"(no auto-post): {text!r}"
                 )
         except Exception as e:
             logger.error(f"Resolver: post failed for #{pred.id}: {e}")

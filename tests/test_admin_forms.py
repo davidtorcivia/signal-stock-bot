@@ -11,6 +11,7 @@ from werkzeug.datastructures import MultiDict
 
 from src.admin.blueprint import create_admin_blueprint
 from src.settings_store import SettingsStore
+from tests.admin_login import log_in
 
 
 class _FormFields(HTMLParser):
@@ -77,17 +78,20 @@ def admin(tmp_path):
     create_admin_blueprint(app=app, password_hash=b"x", settings_store=store,
                            signal_handler=None, loop=None, admin_phone="+1")
     client = app.test_client()
-    with client.session_transaction() as s:
-        s["authenticated"] = True
+    log_in(client)
     return store, client
+
+
+def _submitted(html):
+    parser = _FormFields()
+    parser.feed(html)
+    return MultiDict(parser.pairs)
 
 
 def _resubmit(client, path):
     page = client.get(path)
     assert page.status_code == 200
-    parser = _FormFields()
-    parser.feed(page.get_data(as_text=True))
-    resp = client.post(path, data=MultiDict(parser.pairs))
+    resp = client.post(path, data=_submitted(page.get_data(as_text=True)))
     assert resp.status_code == 200
     body = resp.get_data(as_text=True)
     assert 'class="error' not in body.split("<main")[-1], body[:2000]
@@ -117,9 +121,6 @@ SEEDED = {
     "jev_enabled": False,
     "wsb_subreddit": "wallstreetbets",
     "wsb_indexable": False,
-    "MASSIVE_PRO": False,
-    "FRED_API_KEY": "fred-secret",
-    "admin_numbers": ["+15551234567", "9bd86151-d907-4ac4-b8ce-9822947f8ade"],
     "bot_name": "Sigil",
 }
 
@@ -136,8 +137,20 @@ def test_resubmitting_a_page_changes_nothing(admin, path):
     # always were); anything already stored must come back unchanged.
     changed = {k: (v, after.get(k)) for k, v in before.items() if after.get(k) != v}
     assert not changed
-    for secret in ("sk-secret-llm", "sk-secret-dt", "fred-secret"):
+    for secret in ("sk-secret-llm", "sk-secret-dt"):
         assert secret not in body
+
+
+def test_settings_page_offers_no_field_that_only_works_from_env(admin):
+    """Config reads these from the environment, so a field here would say
+    "Saved" and change nothing."""
+    _store, client = admin
+    body = client.get("/admin/settings").get_data(as_text=True)
+    for key in ("command_prefix", "admin_numbers", "webhook_secret", "MASSIVE_PRO",
+                "ALPHAVANTAGE_API_KEY", "POLYGON_API_KEY", "FINNHUB_API_KEY",
+                "TWELVEDATA_API_KEY", "FRED_API_KEY"):
+        assert f'name="{key}"' not in body
+    assert ".env" in body
 
 
 def test_llm_toggles_turn_off_and_on(admin):
@@ -153,6 +166,42 @@ def test_llm_toggles_turn_off_and_on(admin):
     pairs = [(k, v) for k, v in parser.pairs if not (k in off and v == "true")]
     client.post("/admin/llm", data=MultiDict(pairs))
     assert all(store.get(k) is False for k in off)
+
+
+def test_llm_page_error_saves_nothing_and_keeps_what_was_typed(admin):
+    store, client = admin
+    store.set("llm_system_prompt", "old prompt")
+    store.set("reactor_enabled", True)
+    before = dict(store.all())
+    data = _submitted(client.get("/admin/llm").get_data(as_text=True))
+    data["llm_base_url"] = "http://host:11434/v1"  # refused: single-word host
+    data["llm_model"] = "new-model"
+    data["llm_system_prompt"] = "new prompt"
+    data["llm_api_key"] = "sk-typed"
+    data.setlist("reactor_enabled", ["false"])
+    body = client.post("/admin/llm", data=data).get_data(as_text=True)
+    assert "Nothing was saved" in body
+    assert dict(store.all()) == before
+    shown = _submitted(body)
+    assert shown["llm_system_prompt"] == "new prompt"
+    assert shown["llm_model"] == "new-model"
+    assert shown["reactor_enabled"] == "false"
+    assert "sk-typed" not in body
+
+
+def test_settings_page_error_saves_nothing_and_keeps_what_was_typed(admin):
+    store, client = admin
+    store.set("bot_name", "Sigil")
+    data = _submitted(client.get("/admin/settings").get_data(as_text=True))
+    data["bot_name"] = "Oracle"
+    data["wsb_redlib_base_url"] = "http://redlib"
+    data.setlist("wsb_indexable", ["false"])
+    body = client.post("/admin/settings", data=data).get_data(as_text=True)
+    assert "Nothing was saved" in body
+    assert store.all() == {"bot_name": "Sigil"}
+    shown = _submitted(body)
+    assert shown["bot_name"] == "Oracle"
+    assert shown["wsb_indexable"] == "false"
 
 
 def test_blank_wsb_settings_fall_back_to_defaults(tmp_path):
@@ -171,3 +220,14 @@ def test_blank_wsb_settings_fall_back_to_defaults(tmp_path):
     assert cfg["public_base_url"] == service.DEFAULT_PUBLIC_BASE_URL
     assert cfg["user_agent"] == service.DEFAULT_USER_AGENT
     assert cfg["indexable"] is True
+
+
+def test_unchosen_history_turns_are_dropped_once(tmp_path):
+    """The LLM page used to store its unenforced default on every save."""
+    store = SettingsStore(str(tmp_path / "s.db"))
+    store.set("llm_history_turns", 6)
+    store.drop_unchosen_history_turns()
+    assert store.get("llm_history_turns") is None
+    store.set("llm_history_turns", 6)
+    store.drop_unchosen_history_turns()
+    assert store.get("llm_history_turns") == 6

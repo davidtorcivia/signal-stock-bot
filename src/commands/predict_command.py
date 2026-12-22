@@ -2,7 +2,7 @@
 Prediction commands.
 
   !predict <claim> by <when>     create
-  !predictions [@user]           list open
+  !predictions [name | me]       list open
   !resolve <id> right|wrong|unclear [reason]   manually mark
   !leaderboard                   group accuracy ranking
 
@@ -29,9 +29,9 @@ from zoneinfo import ZoneInfo
 
 import dateparser
 
-# Day-boundary timezone for the "no same-day predictions" rule. We anchor
-# to ET because the bot's home TZ is ET (see llm/client.py) and most users
-# are US-based; there's no per-user TZ stored to do anything finer.
+# Timezone for reading deadlines and for the "no same-day predictions" rule.
+# We anchor to ET because the bot's home TZ is ET (see llm/client.py) and
+# most users are US-based; there's no per-user TZ stored to do anything finer.
 _PREDICTION_DAY_TZ = ZoneInfo("America/New_York")
 
 from ..database import hash_phone
@@ -41,7 +41,9 @@ from ..predictions import (
     VALID_VERDICTS,
     VERDICT_EMOJI,
 )
+from ..utils import resolve_offline
 from .base import BaseCommand, CommandContext, CommandResult
+from .name_command import name_hint
 
 logger = logging.getLogger(__name__)
 
@@ -75,9 +77,27 @@ def _utc_now() -> dt.datetime:
 _DATEPARSER_SETTINGS = {
     "PREFER_DATES_FROM": "future",   # "by June 1" in May → this June; in July → next June
     "RETURN_AS_TIMEZONE_AWARE": True,
-    "TIMEZONE": "UTC",
-    "TO_TIMEZONE": "UTC",
+    "TIMEZONE": "America/New_York",
+    "TO_TIMEZONE": "America/New_York",
 }
+
+# The deadline names a time of day, so it isn't moved to the close.
+_HAS_CLOCK_TIME = re.compile(
+    r"\d:\d\d|\d\s*[ap]\.?m\b|\d\s*(?:h|hrs?|mins?)\b|\bhours?\b|\bminutes?\b"
+    r"|\bnoon\b|\b(?:morning|afternoon|evening|night)\b",
+    re.IGNORECASE,
+)
+
+# How a model writes "that day" when asked for a UTC timestamp. Read as an
+# instant it would be the evening before in ET.
+_MIDNIGHT_UTC_DATE = re.compile(
+    r"(\d{4}-\d{2}-\d{2})[T ]00:00(?::00(?:\.0+)?)?\s*(?:Z|UTC|\+00:00)", re.IGNORECASE,
+)
+
+
+def _at_close(day: dt.datetime) -> dt.datetime:
+    """16:15 ET that day: the close, plus time for the price to settle."""
+    return day.replace(hour=16, minute=15, second=0, microsecond=0)
 
 
 # Patterns that signal the user explicitly meant a future year, so the
@@ -119,7 +139,7 @@ def _resolve_weekday(text: str) -> Optional[dt.datetime]:
     if not m:
         return None
     target_dow = _WEEKDAYS[m.group("day").lower()]
-    now = _utc_now()
+    now = _utc_now().astimezone(_PREDICTION_DAY_TZ)
     days_ahead = (target_dow - now.weekday()) % 7
     if days_ahead == 0:
         days_ahead = 7  # "Friday" said on Friday means next Friday
@@ -127,8 +147,7 @@ def _resolve_weekday(text: str) -> Optional[dt.datetime]:
         # "next Friday" said on Sunday traditionally means the Friday of
         # the *following* week — bump if we'd otherwise resolve to this week.
         days_ahead += 7
-    target = now + dt.timedelta(days=days_ahead)
-    return target.replace(hour=21, minute=0, second=0, microsecond=0)
+    return _at_close(now + dt.timedelta(days=days_ahead))
 
 
 def _parse_deadline(text: str) -> Optional[float]:
@@ -137,51 +156,60 @@ def _parse_deadline(text: str) -> Optional[float]:
     Uses `dateparser` which natively handles relative phrases ("tomorrow",
     "in 2 weeks", "next Friday") as well as ISO/named dates. EOY/EOM/EOW
     are handled explicitly because dateparser doesn't recognize them.
-    Defaults missing time-of-day to 21:00 UTC ≈ post-NY-market-close so
-    same-day "by today" checks fire after the close.
+    Everything is read in ET, and a missing time of day means just after
+    the NY market close.
     """
     text = text.strip()
     if not text:
         return None
 
-    now = _utc_now()
+    now = _utc_now().astimezone(_PREDICTION_DAY_TZ)
     upper = text.upper().replace(" ", "")
     if upper in ("EOY", "ENDOFYEAR", "ENDOFTHEYEAR"):
-        return dt.datetime(now.year, 12, 31, 21, 0, tzinfo=dt.timezone.utc).timestamp()
+        return _at_close(now.replace(month=12, day=31)).timestamp()
     if upper in ("EOM", "ENDOFMONTH"):
         next_month = now.replace(day=28) + dt.timedelta(days=4)
         last = next_month - dt.timedelta(days=next_month.day)
-        return last.replace(hour=21, minute=0, second=0, microsecond=0).timestamp()
+        return _at_close(last).timestamp()
     if upper in ("EOW", "ENDOFWEEK"):
         days_to_friday = (4 - now.weekday()) % 7 or 7
-        target = now + dt.timedelta(days=days_to_friday)
-        return target.replace(hour=21, minute=0, second=0, microsecond=0).timestamp()
+        return _at_close(now + dt.timedelta(days=days_to_friday)).timestamp()
 
     # Weekday phrases — dateparser is unreliable on these
     weekday_match = _resolve_weekday(text)
     if weekday_match is not None:
         return weekday_match.timestamp()
 
+    date_only = _MIDNIGHT_UTC_DATE.fullmatch(text)
+    if date_only:
+        text = date_only.group(1)
+
     try:
-        parsed = dateparser.parse(text, settings=_DATEPARSER_SETTINGS)
+        parsed = dateparser.parse(text, settings={
+            **_DATEPARSER_SETTINGS, "RELATIVE_BASE": now.replace(tzinfo=None),
+        })
     except Exception:
         return None
     if parsed is None:
         return None
-    # Ensure UTC even if dateparser elided tzinfo somehow
+    # Ensure a timezone even if dateparser elided it somehow. dateparser's own
+    # tzinfo has a fixed offset, so go through ET proper either way.
     if parsed.tzinfo is None:
-        parsed = parsed.replace(tzinfo=dt.timezone.utc)
-    # If user gave a date with no explicit time, default to 21:00 UTC
-    if parsed.hour == 0 and parsed.minute == 0 and parsed.second == 0:
-        parsed = parsed.replace(hour=21)
+        parsed = parsed.replace(tzinfo=_PREDICTION_DAY_TZ)
+    parsed = parsed.astimezone(_PREDICTION_DAY_TZ)
+    # Without a stated time dateparser gives midnight for a date, and the
+    # current time of day for "tomorrow" or "in 2 days".
+    midnight = parsed.hour == 0 and parsed.minute == 0 and parsed.second == 0
+    if midnight or not _HAS_CLOCK_TIME.search(text):
+        parsed = _at_close(parsed)
 
     # Year-bump correction: dateparser's `PREFER_DATES_FROM: future`
-    # mis-handles "Month Day" said on or after that day in UTC — it
-    # bumps to NEXT year (e.g. "April 29" said at 02:00 UTC on
+    # mis-handles "Month Day" said on that day — it
+    # bumps to NEXT year (e.g. "April 29" said at 02:00 on
     # April 29 → April 29, 2027 instead of 2026). When the parsed
     # date is more than 6 months out AND the user didn't explicitly
     # mention a future year, prefer the same-year interpretation if
-    # it's still in the future after applying the 21:00 UTC default.
+    # it's still in the future after applying the close default.
     if (parsed - now).days > 180 and not _has_explicit_future_year(text):
         candidate = parsed.replace(year=parsed.year - 1)
         if candidate > now:
@@ -190,6 +218,16 @@ def _parse_deadline(text: str) -> Optional[float]:
     if parsed <= now:
         return None
     return parsed.timestamp()
+
+
+def _price_symbol(raw: str) -> str:
+    """The symbol to quote at the deadline: "btc" and "BTC" → BTC-USD.
+
+    Takes the ticker as it was typed, since lower-case "gold" is the metal
+    and upper-case GOLD a stock.
+    """
+    known = resolve_offline(raw)
+    return known[0] if known else raw.upper()
 
 
 def _parse_stock_shape(text: str) -> Optional[dict]:
@@ -205,7 +243,7 @@ def _parse_stock_shape(text: str) -> Optional[dict]:
     return {
         "claim": text.strip(),
         "deadline_utc": when_ts,
-        "ticker": m.group("ticker").upper(),
+        "ticker": _price_symbol(m.group("ticker")),
         "threshold": float(m.group("thresh")),
         "direction": direction,
     }
@@ -320,7 +358,7 @@ async def _llm_extract(llm_client, raw: str) -> Optional[dict]:
         and isinstance(direction, str)
         and direction.lower() in ("above", "below")
     ):
-        out["ticker"] = ticker.upper()
+        out["ticker"] = _price_symbol(ticker.strip())
         out["threshold"] = float(threshold)
         out["direction"] = direction.lower()
     return out
@@ -340,7 +378,7 @@ def _format_remaining(deadline_utc: float) -> str:
 
 
 def _format_deadline(deadline_utc: float) -> str:
-    return dt.datetime.fromtimestamp(deadline_utc, tz=dt.timezone.utc).strftime("%Y-%m-%d")
+    return dt.datetime.fromtimestamp(deadline_utc, tz=_PREDICTION_DAY_TZ).strftime("%Y-%m-%d")
 
 
 def _deadline_is_future_day(deadline_utc: float) -> bool:
@@ -574,10 +612,11 @@ class PredictCommand(BaseCommand):
             return CommandResult.error(err)
         assert parsed is not None  # extract_prediction guarantees this when err is None
 
+        label = self._label(ctx.sender)
         try:
             pred_id = await self.store.create(
                 user_hash=hash_phone(ctx.sender),
-                user_label=self._label(ctx.sender),
+                user_label=label,
                 group_id=ctx.group_id,
                 context_key=ctx.context_key(),
                 claim=parsed["claim"],
@@ -601,49 +640,118 @@ class PredictCommand(BaseCommand):
             f"✓ #{pred_id} logged: \"{parsed['claim']}\"\n"
             f"  Due {pretty_deadline}{kind_note}\n"
             f"  Anyone can `!resolve {pred_id} right|wrong|unclear` later."
+            f"{name_hint(ctx, label)}"
         )
+
+
+def live_label(name_registry, user_hash: str, fallback: str) -> str:
+    """Prefer the registry's current name over the stored label.
+
+    Stored labels freeze at prediction-creation time; if a user
+    registers a name (or changes it) afterwards, lists should reflect
+    that without having to resolve every old row.
+    """
+    if name_registry is not None:
+        cached = name_registry._cache.get(user_hash)
+        if cached:
+            return cached
+    return fallback or "(unknown)"
+
+
+# How the signal handler writes a tapped @mention into the text.
+_MENTION_RE = re.compile(r"^\[@mention: (.+)\]$")
 
 
 class PredictionsCommand(BaseCommand):
     name = "predictions"
     aliases = ["preds", "mybets"]
-    description = "List open predictions for yourself or another user."
-    usage = "!predictions [@user]"
+    description = "List this chat's open predictions, or one person's."
+    usage = "!predictions [name | me]"
     help_explanation = (
-        "Shows pending predictions in this chat. With no argument, shows "
-        "your own; with `@user` or a name, shows theirs. Resolved ones "
-        "are not listed — see !leaderboard for tallies."
+        "Shows everyone's open predictions in this chat, soonest deadline "
+        "first. With a name or `@user`, shows theirs and their record so "
+        "far; `me` shows yours. For everyone's record, see !leaderboard."
     )
+    MAX_ROWS = 20
 
     def __init__(self, store: PredictionStore, name_registry=None):
         self.store = store
         self.name_registry = name_registry
 
     async def execute(self, ctx: CommandContext) -> CommandResult:
-        # For now: only the caller's own list. Cross-user lookup needs a
-        # name→hash map, which the registry doesn't expose; punt on that.
-        target_label = "Your"
-        target_hash = hash_phone(ctx.sender)
+        raw = " ".join(ctx.args).strip()
+        mention = _MENTION_RE.match(raw)
+        name = (mention.group(1) if mention else raw).lstrip("@").strip()
+        if not name and ctx.command == "mybets":
+            name = "me"
 
-        rows = await self.store.list_for_user(
-            target_hash,
-            context_key=ctx.context_key(),
-            only_pending=True,
-            limit=20,
+        open_here = await self.store.list_open(ctx.context_key())
+        if not name:
+            return self._render(
+                "Open predictions here", open_here, with_names=True, mine=True,
+            )
+
+        # Look among the people with predictions here, which also covers
+        # the bots and anyone without a registered name ("...4137").
+        people = [
+            (live_label(self.name_registry, r["user_hash"], r["label"]), r)
+            for r in await self.store.leaderboard(ctx.context_key(), limit=1000)
+        ]
+        me = self.store.person(hash_phone(ctx.sender))
+        if name.lower() in ("me", "mine"):
+            matches = [(label, r) for label, r in people if r["user_hash"] == me]
+        else:
+            wanted = name.strip(".").lower()
+            # An old name still finds someone, unless another person has it now.
+            matches = [
+                (label, r) for label, r in people
+                if label.strip(".").lower() == wanted
+            ]
+            if not matches and not (
+                self.name_registry is not None and self.name_registry.is_taken(wanted)
+            ):
+                matches = [
+                    (label, r) for label, r in people
+                    if (r["label"] or "").strip(".").lower() == wanted
+                ]
+            if not matches:
+                known = ", ".join(sorted({label for label, _ in people}))
+                return CommandResult.error(
+                    f"No predictions here from {name}."
+                    + (f" There are some from: {known}." if known else "")
+                )
+
+        theirs = {h for _, r in matches for h in r["hashes"]}
+        mine = not matches or me in {r["user_hash"] for _, r in matches}
+        title = ("Your" if mine else f"{matches[0][0]}'s") + " open predictions"
+        right = sum(r["right"] for _, r in matches)
+        judged = right + sum(r["wrong"] for _, r in matches)
+        if judged:
+            title += f" ({right}/{judged} right so far)"
+        return self._render(
+            title, [p for p in open_here if p.user_hash in theirs], mine=mine,
         )
-        if not rows:
-            return CommandResult.ok(
-                f"{target_label} open predictions: (none)\n"
-                f"  Make one with `!predict <claim> by <date>`."
-            )
 
-        lines = [f"{target_label} open predictions:"]
-        for p in rows:
-            remaining = _format_remaining(p.deadline_utc)
-            deadline_str = _format_deadline(p.deadline_utc)
-            lines.append(
-                f"  #{p.id} ({remaining}, due {deadline_str}) — {p.claim}"
+    def _render(
+        self, title: str, rows: list, *, with_names: bool = False, mine: bool,
+    ) -> CommandResult:
+        if not rows:
+            hint = (
+                "\n  Make one with `!predict <claim> by <date>`." if mine else ""
             )
+            return CommandResult.ok(f"{title}: (none){hint}")
+        lines = [f"{title}:"]
+        for p in rows[:self.MAX_ROWS]:
+            who = ""
+            if with_names:
+                who = f" {live_label(self.name_registry, p.user_hash, p.user_label)}:"
+            lines.append(
+                f"  #{p.id}{who} {p.claim} "
+                f"({_format_remaining(p.deadline_utc)}, "
+                f"due {_format_deadline(p.deadline_utc)})"
+            )
+        if len(rows) > self.MAX_ROWS:
+            lines.append(f"  …and {len(rows) - self.MAX_ROWS} due later.")
         return CommandResult.ok("\n".join(lines))
 
 
@@ -668,7 +776,8 @@ class ResolveCommand(BaseCommand):
     ):
         self.store = store
         self.name_registry = name_registry
-        self.admin_numbers = list(admin_numbers or [])
+        # Not a copy: SignalHandler adds admins' UUIDs to the shared list.
+        self.admin_numbers = admin_numbers or []
 
     def _is_admin(self, sender: str) -> bool:
         return bool(sender) and sender in self.admin_numbers
@@ -731,8 +840,9 @@ class ResolveCommand(BaseCommand):
             )
             record_str = ""
             if record["accuracy"] is not None:
+                label = live_label(self.name_registry, pred.user_hash, pred.user_label)
                 record_str = (
-                    f"\n  {pred.user_label}'s record: {record['right']}/"
+                    f"\n  {label}'s record: {record['right']}/"
                     f"{record['right'] + record['wrong']} "
                     f"({int(record['accuracy'] * 100)}%)"
                 )
@@ -768,29 +878,17 @@ class LeaderboardCommand(BaseCommand):
     description = "Prediction accuracy ranking for this chat."
     usage = "!leaderboard"
     help_explanation = (
-        "Ranks chat members by prediction accuracy. `unclear` and "
-        "still-pending predictions don't affect the percentage."
+        "Ranks chat members by prediction accuracy, where a longer record "
+        "beats one lucky guess: 9/10 ranks above 1/1. `unclear` and "
+        "still-pending predictions don't count."
     )
 
     def __init__(self, store: PredictionStore, name_registry=None):
         self.store = store
         self.name_registry = name_registry
 
-    def _live_label(self, user_hash: str, fallback: str) -> str:
-        """Prefer the registry's current name over the stored label.
-
-        Stored labels freeze at prediction-creation time; if a user
-        registers a name (or changes it) afterwards, the leaderboard
-        should reflect that without having to resolve every old row.
-        """
-        if self.name_registry is not None:
-            cached = self.name_registry._cache.get(user_hash)
-            if cached:
-                return cached
-        return fallback or "(unknown)"
-
     async def execute(self, ctx: CommandContext) -> CommandResult:
-        rows = await self.store.leaderboard(ctx.context_key(), limit=20)
+        rows = await self.store.leaderboard(ctx.context_key(), limit=1000)
         scoring = [r for r in rows if (r["right"] + r["wrong"]) > 0]
         if not scoring and not any(r["pending"] for r in rows):
             return CommandResult.ok(
@@ -798,13 +896,18 @@ class LeaderboardCommand(BaseCommand):
             )
 
         lines = ["⚖ Prediction leaderboard"]
-        for i, r in enumerate(scoring, 1):
+        last_pct, out_of_order = 100, False
+        for i, r in enumerate(scoring[:20], 1):
             judged = r["right"] + r["wrong"]
             pct = int(r["accuracy"] * 100)
-            label = self._live_label(r["user_hash"], r["label"])
+            out_of_order |= pct > last_pct
+            last_pct = pct
+            label = live_label(self.name_registry, r["user_hash"], r["label"])
             lines.append(
                 f"  {i}. {label:<14} {r['right']}/{judged} ({pct}%)"
             )
+        if out_of_order:
+            lines.append("  Longer records count for more.")
         pending_total = sum(r["pending"] for r in rows)
         if pending_total:
             lines.append(f"\n  {pending_total} still pending.")

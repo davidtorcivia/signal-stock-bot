@@ -757,9 +757,9 @@ class PortfolioStore:
         )
 
     async def reset(self, context_key: str) -> bool:
-        """Wipe the portfolio: drop all positions, trades, tips, cron-runs;
-        re-seed cash to the initial seed. Returns True if a portfolio
-        actually existed (and was reset).
+        """Wipe the portfolio: drop all positions, orders, trades, tips,
+        cron-runs; re-seed cash to the initial seed. Returns True if a
+        portfolio actually existed (and was reset).
 
         Admin-only — exposed via the dashboard. Not callable from chat
         because resetting under your own user would be a leaderboard cheat.
@@ -778,7 +778,7 @@ class PortfolioStore:
                     return False
                 for table in (
                     "positions", "trades", "tips", "portfolio_cron_runs",
-                    "options_positions", "option_trades",
+                    "portfolio_orders", "options_positions", "option_trades",
                 ):
                     await db.execute(
                         f"DELETE FROM {table} WHERE context_key = ?",

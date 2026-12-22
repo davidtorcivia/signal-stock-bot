@@ -12,7 +12,8 @@ import logging
 import re
 import time
 from typing import Any, Optional
-from collections import defaultdict
+from collections import defaultdict, deque
+from functools import partial
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
@@ -105,11 +106,29 @@ def levenshtein_distance(s1: str, s2: str) -> int:
     return prev_row[-1]
 
 
-# Pattern for inline symbol mentions like $AAPL, $BTC-USD
-SYMBOL_MENTION_PATTERN = re.compile(r'\$([A-Z]{1,5}(?:[-\.][A-Z]{1,5})?)', re.IGNORECASE)
+# Pattern for inline symbol mentions like $AAPL, $BTC-USD. Whole words only, so
+# "A$AP" and "$bitcoin" aren't read as the tickers AP and BITCO.
+SYMBOL_MENTION_PATTERN = re.compile(
+    r'(?<![\w$])\$([A-Z]{1,5}(?:[-\.][A-Z]{1,5})?)(?!\w)', re.IGNORECASE,
+)
 
 # Pattern for "corn" easter egg (Bitcoin insider joke) - whole word only
 CORN_PATTERN = re.compile(r'\bcorn\b', re.IGNORECASE)
+
+# Commands that take everything after them, even a "!word" that would otherwise
+# start the next command in a chain ("!help !chart").
+FREE_TEXT_COMMANDS = frozenset({"ask", "help", "predict"})
+
+# Commands whose first word is never a ticker, however much it looks like one.
+_NOT_ABOUT_A_SYMBOL = frozenset({
+    "ask", "help", "iching", "name", "numerology", "predictions", "tarot",
+})
+
+# What makes "!predict this ..." about a stock: "this closes above 300", but
+# not "this winter will be the warmest ever".
+_STOCK_CLAIM = re.compile(
+    r"\b(above|below|over|under|clos\w+|hits?|reach\w*|trad\w+)\b|[$%<>]", re.IGNORECASE,
+)
 
 
 class CommandDispatcher:
@@ -149,9 +168,14 @@ class CommandDispatcher:
         # message.
         self.signal_handler: Any = None
         self.signal_pool: Any = None
+        # Late-bound by main.py: the list object the admin commands share.
+        self.admin_numbers: list[str] = []
         self.media_requests: Any = None  # late-bound by main.py when configured
         # FeedbackArchive, late-bound by main.py. None = no capture.
         self.archive: Any = None
+        # (group, timestamp) of messages it took, so a second bot addressed
+        # in the same message doesn't answer too.
+        self.media_taken: deque = deque(maxlen=50)
         self.commands: dict[str, BaseCommand] = {}
         self._rate_limiter = UserRateLimiter(limit=rate_limit)
         self._corn_cooldown: dict[str, float] = {}  # sender -> last triggered timestamp
@@ -230,6 +254,28 @@ class CommandDispatcher:
         
         return command, args
     
+    def _split_chain(self, message: str) -> list[str]:
+        """Split "!price AAPL !news AAPL" into one string per command.
+
+        A new command starts only where whitespace is followed by the prefix
+        and a word, so the "!" in "wait! what" stays part of the text.
+        """
+        message = message.strip()
+        starts = [0] + [
+            m.end() for m in re.finditer(
+                rf'\s+(?={re.escape(self.prefix)}\w)', message,
+            )
+        ]
+        parts = []
+        for start, end in zip(starts, starts[1:] + [len(message)]):
+            parsed = self.parse_message(message[start:end])
+            handler = self.commands.get(parsed[0]) if parsed else None
+            if handler is not None and handler.name in FREE_TEXT_COMMANDS:
+                parts.append(message[start:])
+                break
+            parts.append(message[start:end].strip())
+        return parts
+
     def extract_inline_symbols(self, text: str) -> list[str]:
         """
         Extract $SYMBOL mentions from natural text.
@@ -245,7 +291,20 @@ class CommandDispatcher:
                 seen.add(upper)
                 symbols.append(upper)
         return symbols[:10]  # Limit to 10 symbols
-    
+
+    def _says_more_than_symbols(self, message: str, addressed_bot=None) -> bool:
+        """True if words remain once $SYMBOLs, @mentions and the bot's own
+        names are taken out."""
+        rest = SYMBOL_MENTION_PATTERN.sub(" ", message)
+        # "[@mention: ...]" is how a tapped mention arrives (message_text.py).
+        rest = re.sub(r"\[@mention[^\]]*\]|@\S+", " ", rest)
+        names = {self.bot_name}
+        if addressed_bot is not None:
+            names |= addressed_bot.alias_set()
+        for name in names:
+            rest = re.sub(rf"\b{re.escape(name)}\b", " ", rest, flags=re.IGNORECASE)
+        return re.search(r"\w", rest) is not None
+
     async def dispatch(
         self,
         sender: str,
@@ -278,11 +337,17 @@ class CommandDispatcher:
             text=message[:240],
         )
 
-        # Cap oversized messages early — protects the regex/NLP path
+        # Cap oversized messages early — protects the regex/NLP path. Only
+        # someone talking to the bot hears about it; a long paste into the
+        # group is cut short and carries on as ordinary chatter.
+        truncated = False
         if len(message) > self.max_message_length:
-            return CommandResult.error(
-                f"Message too long (max {self.max_message_length} chars)."
-            )
+            if mentioned or group_id is None or message.lstrip().startswith(self.prefix):
+                return CommandResult.error(
+                    f"Message too long (max {self.max_message_length} chars)."
+                )
+            message = message[:self.max_message_length]
+            truncated = True
 
         # Resolve access policy for this chat once per message. The
         # caller (signal handler) may have already resolved it for
@@ -318,17 +383,26 @@ class CommandDispatcher:
                 llm=(policy.bot_llm or {}).get(getattr(bot, "id", None)),
             ))
 
-        # Movie/TV request chat: everything that isn't a command or a
-        # mention belongs to the request handler (handed off below, after
+        # Movie/TV request chat: everything that isn't a command or meant
+        # for a bot belongs to the request handler (handed off below, after
         # the group log and rate limit). The reactor is skipped for these so
         # it can't overwrite the ⏳/✅ status reaction with its own pick.
         media_request = (
             self.media_requests is not None
             and bool(target_timestamp)
             and self.media_requests.handles(group_id)
-            and not mentioned
             and not message.strip().startswith(self.prefix)
         )
+        if media_request and mentioned:
+            # Replying "get it in 4K" to the bot's "it's already on the
+            # server" counts as a mention, but it's still a request.
+            media_request = await self.media_requests.claims(
+                message, group_id, sender, quote_text,
+                bot_answers=bool(getattr(policy, "llm_intent", False)),
+            )
+
+        # Set when the reactor has to wait for an inline $SYMBOL lookup.
+        react_after_quote = None
 
         # Fire-and-forget emoji reactor (groups only). Runs in parallel with
         # the rest of dispatch — never blocks command execution and never
@@ -342,16 +416,11 @@ class CommandDispatcher:
             import asyncio
             # bot_will_reply suppresses should_respond inside the reactor
             # when the dispatcher can already tell the message produces a
-            # reply on its own — mention, prefixed command, or inline ticker
-            # (e.g., "$AAPL") which routes to the price command. Without
-            # this, the user gets two replies for one message.
+            # reply on its own — mention or prefixed command. Without this,
+            # the user gets two replies for one message.
+            is_command = message.strip().startswith(self.prefix)
             bot_will_reply = (
-                mentioned
-                or message.strip().startswith(self.prefix)
-                or (
-                    self.enable_inline_symbols
-                    and bool(self.extract_inline_symbols(message))
-                )
+                mentioned or is_command
             )
             # Multi-bot routing: hand the reactor the full enabled-bot
             # roster so the should_respond tool can pick which bot
@@ -392,26 +461,36 @@ class CommandDispatcher:
                             f"{getattr(reactor_bot, 'slug', None)} can't hear)"
                         )
                         reactor_bot = with_ears[0]
-            asyncio.create_task(
-                self.reactor.maybe_react(
-                    sender=sender,
-                    message=message,
-                    group_id=group_id,
-                    target_timestamp=target_timestamp,
-                    policy=policy,
-                    bot_will_reply=bot_will_reply,
-                    bot=reactor_bot,
-                    candidate_bots=candidate_bots,
-                    # The reactor's own model is text-only and scores the
-                    # `[voice note, 0:23]` descriptor, not the audio. It
-                    # carries the media so that IF it decides to answer,
-                    # the spontaneous !ask reaches the writer with the
-                    # bytes attached — otherwise an unaddressed voice
-                    # note gets replied to by a bot that never heard it.
-                    inbound_images=inbound_images,
-                    inbound_audio=inbound_audio,
-                )
+            react = partial(
+                self.reactor.maybe_react,
+                sender=sender,
+                message=message,
+                group_id=group_id,
+                target_timestamp=target_timestamp,
+                policy=policy,
+                is_command=is_command,
+                bot=reactor_bot,
+                candidate_bots=candidate_bots,
+                # The reactor's own model is text-only and scores the
+                # `[voice note, 0:23]` descriptor, not the audio. It
+                # carries the media so that IF it decides to answer,
+                # the spontaneous !ask reaches the writer with the
+                # bytes attached — otherwise an unaddressed voice
+                # note gets replied to by a bot that never heard it.
+                inbound_images=inbound_images,
+                inbound_audio=inbound_audio,
             )
+            if (
+                not bot_will_reply
+                and self.enable_inline_symbols
+                and not truncated
+                and self.extract_inline_symbols(message)
+            ):
+                # "$AAPL" gets a quote but "oh $hit" gets silence, and only
+                # the lookup can tell them apart.
+                react_after_quote = react
+            else:
+                asyncio.create_task(react(bot_will_reply=bot_will_reply))
 
         # Record group messages for LLM context (only if feature is enabled).
         if self.group_log is not None and group_id:
@@ -437,13 +516,14 @@ class CommandDispatcher:
 
         if media_request:
             import asyncio
+            self.media_taken.append((group_id, target_timestamp))
             handler = self.signal_handler
             if self.signal_pool is not None:
                 handler = self.signal_pool.for_bot(self._resolve_bot(
                     group_id, policy=policy, addressed_bot=addressed_bot,
                 ))
             asyncio.create_task(self.media_requests.handle(
-                handler, sender, message, group_id, target_timestamp,
+                handler, sender, message, group_id, target_timestamp, quote_text,
             ))
             return None
         
@@ -473,8 +553,8 @@ class CommandDispatcher:
         
         # Check for command chaining (multiple commands in one message)
         if message.count(self.prefix) > 1 and message.strip().startswith(self.prefix):
-            commands = [f"{self.prefix}{cmd.strip()}" for cmd in message.split(self.prefix) if cmd.strip()]
-            
+            commands = self._split_chain(message)
+
             if len(commands) > 1:
                 results = []
                 for cmd_str in commands:
@@ -482,7 +562,7 @@ class CommandDispatcher:
                     if parsed:
                         command, args = parsed
                         result = await self._execute_command(
-                            command, args, sender, message, group_id, policy,
+                            command, args, sender, cmd_str, group_id, policy,
                             quote_text=quote_text, quote_author=quote_author,
                             quote_timestamp=quote_timestamp,
                             message_timestamp=target_timestamp,
@@ -511,13 +591,30 @@ class CommandDispatcher:
                 inbound_audio=inbound_audio,
             )
 
-        # Try inline symbol detection if enabled
-        if self.enable_inline_symbols:
+        is_dm = group_id is None
+
+        # If this context wants LLM-as-intent, route through !ask instead of
+        # the regex NLP parser. Every DM goes (it's a conversation, not a
+        # stock query that has to pass _looks_like_query); groups only when
+        # the bot is addressed.
+        llm_chat = (
+            (mentioned or is_dm)
+            and policy is not None
+            and getattr(policy, "llm_intent", False)
+            and self.ask_command is not None
+        )
+
+        # Try inline symbol detection if enabled. A question about a $SYMBOL
+        # goes to the LLM below; the symbol alone still gets the quick quote.
+        # A ticker somewhere in a long paste isn't a request for either.
+        if self.enable_inline_symbols and not truncated and not (
+            llm_chat and self._says_more_than_symbols(message, addressed_bot)
+        ):
             symbols = self.extract_inline_symbols(message)
             if symbols:
                 logger.info(f"Detected inline symbols: {symbols}")
                 # Route to price command
-                return await self._execute_command(
+                result = await self._execute_command(
                     "price", symbols, sender, message, group_id, policy,
                     quote_text=quote_text, quote_author=quote_author,
                     quote_timestamp=quote_timestamp,
@@ -526,23 +623,23 @@ class CommandDispatcher:
                     inbound_images=inbound_images,
                     inbound_audio=inbound_audio,
                 )
-        
+                # Group chatter that only looks like a ticker: nobody asked
+                # the bot, so a failed lookup stays silent.
+                if not is_dm and not mentioned and not result.success:
+                    result = None
+                if react_after_quote is not None:
+                    import asyncio
+                    asyncio.create_task(
+                        react_after_quote(bot_will_reply=result is not None)
+                    )
+                return result
+
         # Try natural language intent parsing
         # In groups: Only triggers if explicitly mentioned
         # In DMs: Can trigger passively if it looks like a query
-        is_dm = group_id is None
         trigger_nlp = mentioned or (is_dm and self._looks_like_query(message))
 
-        # If this context wants LLM-as-intent, route through !ask instead of
-        # the regex NLP parser. Every DM goes (it's a conversation, not a
-        # stock query that has to pass _looks_like_query); groups only when
-        # the bot is addressed.
-        if (
-            (mentioned or is_dm)
-            and policy is not None
-            and getattr(policy, "llm_intent", False)
-            and self.ask_command is not None
-        ):
+        if llm_chat:
             # Strip a leading @mention so the LLM doesn't waste tokens on it.
             cleaned = re.sub(r'@\S+\s*', '', message, count=1) if mentioned else message
             cleaned = re.sub(
@@ -562,11 +659,16 @@ class CommandDispatcher:
                     quote_author=quote_author,
                     quote_timestamp=quote_timestamp,
                     message_timestamp=target_timestamp,
+                    routed_from_chat=True,
                     inbound_images=inbound_images or [],
                     inbound_audio=inbound_audio or [],
                 )
                 try:
-                    return await self.ask_command.execute(synthetic_ctx)
+                    answer = await self.ask_command.execute(synthetic_ctx)
+                    if (self.media_requests is not None and answer is not None
+                            and self.media_requests.handles(group_id)):
+                        self.media_requests.heard(group_id, answer.text or "")
+                    return answer
                 except Exception as e:
                     logger.exception(f"llm_intent routing failed: {e}")
                     # Fall through to the NLP path below
@@ -673,8 +775,12 @@ class CommandDispatcher:
                         chained_symbol = intent.symbols[0]
                     
                     logger.info(f"Intent parsed: {intent.command} {intent.symbols} (confidence: {intent.confidence:.2f})")
+                    # What's left ("3m", "--since=2023") isn't a ticker to price.
+                    args = intent.args
+                    if intent.command == "price" and intent.symbols:
+                        args = intent.symbols
                     result = await self._execute_command(
-                        intent.command, intent.args, sender, message, group_id,
+                        intent.command, args, sender, message, group_id,
                         policy, addressed_bot=addressed_bot,
                         quote_text=quote_text, quote_author=quote_author,
                         quote_timestamp=quote_timestamp,
@@ -767,7 +873,8 @@ class CommandDispatcher:
             return
             
         symbol = None
-        if args:
+        # "!name Dave" doesn't make DAVE the stock "it" means next.
+        if args and self.commands[command].name not in _NOT_ABOUT_A_SYMBOL:
             candidate = args[0].upper()
             if candidate.isalpha() and 2 <= len(candidate) <= 6:
                 symbol = candidate
@@ -794,9 +901,6 @@ class CommandDispatcher:
         inbound_audio: Optional[list[dict]] = None,
     ) -> CommandResult:
         """Execute a command with the given arguments."""
-        # Resolve context (pronouns)
-        args = await self._resolve_context(sender, args)
-
         handler = self.commands.get(command)
         if not handler:
             suggestion = self._find_closest_command(command)
@@ -805,6 +909,12 @@ class CommandDispatcher:
                 msg += f"\n  Did you mean: {self.prefix}{suggestion}"
             msg += f"\nType {self.prefix}help for commands"
             return CommandResult.error(msg)
+
+        # "!chart it" means the last ticker; "!name That Guy" doesn't.
+        if handler.name not in _NOT_ABOUT_A_SYMBOL and (
+            handler.name != "predict" or _STOCK_CLAIM.search(" ".join(args))
+        ):
+            args = await self._resolve_context(sender, args)
 
         # Gate on context policy (gate by canonical handler.name so aliases
         # follow their parent command's rule).
@@ -872,9 +982,9 @@ class CommandDispatcher:
         policy=None,
         reason: str = "",
         bot_override=None,
+        target_timestamp: Optional[int] = None,
         inbound_images: Optional[list[dict]] = None,
         inbound_audio: Optional[list[dict]] = None,
-        target_timestamp: Optional[int] = None,
     ) -> None:
         """Run !ask spontaneously on behalf of the reactor's should_respond tool.
 
@@ -890,8 +1000,8 @@ class CommandDispatcher:
         preserved.
 
         `target_timestamp` is the Signal timestamp of the message being
-        answered. Only the feedback archive reads it; the reply itself
-        doesn't depend on it.
+        answered, used as the reply's message_timestamp and by the
+        feedback archive.
 
         Errors are logged and swallowed; the reactor must never affect the
         rest of the bot.
@@ -947,6 +1057,7 @@ class CommandDispatcher:
             args=[message] if message else [""],
             policy=policy,
             bot=_resolve_responder(),
+            message_timestamp=target_timestamp,
             implicit_reason=reason or "(reactor flagged this as worth a reply)",
             # Media the reactor carried over from the inbound message.
             # `message` here is the descriptor text ("[voice note, 0:23]"),

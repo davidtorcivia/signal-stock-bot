@@ -209,7 +209,8 @@ def _extract_json(text: str) -> Optional[dict]:
     if not candidate:
         return None
     try:
-        obj = json.loads(candidate)
+        # strict=False: models put real line breaks inside the body string.
+        obj = json.loads(candidate, strict=False)
         return obj if isinstance(obj, dict) else None
     except (ValueError, TypeError):
         return None
@@ -351,6 +352,11 @@ class WSBDigestService:
             return None
 
         headline, teaser, body_md, tldr = _parse_analysis(analysis, date=digest.date)
+        # Broken or cut-off JSON comes back as if it were prose.
+        if body_md.startswith("{") or '"headline":' in body_md:
+            logger.warning("WSB digest: unreadable analysis (%r) — skipping",
+                           analysis[:80])
+            return None
 
         rec = self._record_from(digest, headline, teaser, body_md, now)
         site = WSBSiteGenerator(

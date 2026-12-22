@@ -197,8 +197,9 @@ class MemoryStore:
         """Insert a memory. Returns the row id, or None on bad input.
 
         Dedup: if a row with the same (context_id, subject_key, kind)
-        already holds near-duplicate content, return that row's id
-        instead of inserting a parallel one. Read+write runs under
+        already holds near-duplicate content, overwrite it with the new
+        wording and return its id instead of inserting a parallel one.
+        Read+write runs under
         BEGIN IMMEDIATE so two concurrent writers can't both miss the
         duplicate and insert.
         """
@@ -235,6 +236,14 @@ class MemoryStore:
                 )
                 for row in await cursor.fetchall():
                     if _is_near_duplicate(row[1], content):
+                        # The differing words may be the point: a changed
+                        # number or date in an otherwise identical fact.
+                        await db.execute(
+                            "UPDATE context_memories SET content = ?, "
+                            "source_user_hash = ?, source_message_at = ?, "
+                            "updated_at = ? WHERE id = ?",
+                            (content, speaker, source_message_at, now, row[0]),
+                        )
                         await db.commit()
                         return row[0]
 
@@ -620,6 +629,10 @@ class SubjectResolver:
 # across many active subjects, so cap total lines hard. Each subject gets
 # its most recent rows first, then we fall through to other subjects.
 MAX_PREAMBLE_LINES = 30
+# Per-subject caps, so the subjects rendered first can't spend the whole
+# budget. The current speaker gets whatever is left.
+MAX_SELF_LINES = 8
+MAX_OTHER_SUBJECT_LINES = 6
 
 # Always-visible subjects, in render order. Bot-self FIRST so the model
 # reads its own identity before anything else; room context next; then
@@ -702,6 +715,8 @@ async def build_preamble(
         _add(f"{SUBJECT_FREETEXT_PREFIX}sender",
              sender_label or "the speaker")
 
+    speaker_keys = seen - set(ALWAYS_INCLUDE_KEYS)
+
     for h, name in _detect_named_subjects(current_message_text, name_registry):
         _add(canonical_key(name_registry, h), name)
 
@@ -726,6 +741,12 @@ async def build_preamble(
         )
         if not rows:
             continue
+        if key == SUBJECT_SELF:
+            # Who the bot is outranks its newer calls and commitments.
+            rows.sort(key=lambda row: row["kind"] != KIND_IDENTITY)
+            rows = rows[:MAX_SELF_LINES]
+        elif key not in speaker_keys:
+            rows = rows[:MAX_OTHER_SUBJECT_LINES]
         rendered: list[str] = []
         for r in rows:
             if line_budget <= 0:

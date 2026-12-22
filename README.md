@@ -33,6 +33,7 @@ A self-hosted Signal bot for real-time stock quotes, market data, technical anal
 - **Twitter / X URL expansion** — pasted tweet links auto-resolve to text via fxtwitter so the LLM sees what users shared
 - **Predictions game** — `!predict <claim> by <date>`, multi-user consensus `!resolve`, leaderboard, auto-resolver (cron + Sigil with research tools); LLM tools `predict_self` / `predict_for(subject)` / `predict_update(id)` so the bot can stake its own forecasts, log on behalf of a chat member, or fix mis-extracted claims within a 15-min grace window
 - **Per-context daily oracles** — each group can have any number of scheduled posts (tarot draw / I Ching cast / pre-market check / closing recap / freeform). Schedules are sunrise/sunset (NYC anchor) ± offset minutes or fixed clock time in any IANA timezone, with optional weekdays-only filter. Heuristic prepopulation seeds sensible defaults based on context labels
+- **Movie & TV requests** — chosen groups request titles through Radarr/Sonarr, swap in another version, report missing or corrupted files, and get suggestions from your Emby catalog
 - **Divination** — `!tarot` (Rider-Waite-Smith deck), `!iching` (King-Wen 64 hexagrams), `!numerology` (Pythagorean — life path / personal year / expression / soul urge / personality, master numbers preserved)
 
 ---
@@ -306,6 +307,8 @@ Help text explains:
 |---------|---------|-------------|
 | `!ask <question>` | `!a` | Send a question to the configured LLM with bot + MCP tools available |
 | `!ask reset` | — | Clear conversation history for the current chat |
+| `!help [topic \| command \| question]` | `!h`, `!?` | A few things to try. `!help games` lists a topic, `!help all` lists everything this chat allows, `!help chart` explains one command |
+| `!name [name]` | `!callme` | Choose what the bot calls you, in every chat. "Call me Dave" works too. A name someone else has is refused, because two people sharing a name share memories |
 
 The `!ask` alias is editable from `/admin/llm` (default `ask`, but `!ai`, `!sigil`, etc. all work the same). See [LLM Integration](#llm-integration).
 
@@ -314,7 +317,7 @@ The `!ask` alias is editable from `/admin/llm` (default `ask`, but `!ai`, `!sigi
 | Command | Aliases | Description |
 |---------|---------|-------------|
 | `!predict <claim> by <when>` | `!bet`, `!forecast` | Log a dated prediction. Stock-shape claims auto-resolve via live price; freeform claims get LLM-judged at the deadline |
-| `!predictions [@user]` | `!preds`, `!mybets` | List open predictions (yours by default) |
+| `!predictions [name \| me]` | `!preds` | Everyone's open predictions in this chat, soonest deadline first. A name or `@user` shows theirs and their record. `!mybets` is `!predictions me` |
 | `!resolve <id> right\|wrong\|unclear [reason]` | `!verdict` | Cast a resolution vote (see [Predictions Game](#predictions-game) for the consensus rules) |
 | `!leaderboard` | `!lb`, `!scores` | Per-chat accuracy ranking |
 
@@ -368,7 +371,7 @@ Aliases: `!numbers`, `!num`. Pythagorean letter values; Y treated as consonant; 
 | `!cache stats` | View cache hit rates |
 | `!cache clear` | Flush all caches |
 
-Restricted to numbers in `ADMIN_NUMBERS`. The full admin surface lives in the [web UI](#admin-web-ui).
+Restricted to people listed in `ADMIN_NUMBERS`. The full admin surface lives in the [web UI](#admin-web-ui).
 
 ---
 
@@ -447,10 +450,11 @@ The hash file is bind-mounted read-only into the container at `/app/admin_passwo
 1. Browse to **http://&lt;host&gt;:5000/admin/login**
 2. Enter the password
 3. The bot DMs a 6-digit code to the **first** number in `ADMIN_NUMBERS` via Signal
-4. Enter the code → session is established (12-hour lifetime)
+4. Enter the code → session is established (12-hour lifetime; restarting the bot logs you out)
 
 Security:
-- bcrypt password (12 rounds), Signal-delivered 2FA code (single-use, 5-min TTL, max 5 attempts), 5 attempts / 15 min per-IP login limit
+- bcrypt password (12 rounds), Signal-delivered 2FA code (single-use, 5-min TTL, max 5 attempts), 5 attempts / 15 min per-IP login limit (a sent code counts as an attempt until one is entered correctly)
+- Codes and sessions are kept in the bot's memory, not in the cookie; logging out ends the session everywhere the cookie was copied
 - CSRF tokens on every form
 - Session cookie is `HttpOnly` + `SameSite=Lax` (set `SESSION_COOKIE_SECURE=true` when behind TLS)
 
@@ -471,14 +475,15 @@ For internet exposure, put Caddy/nginx in front for TLS and set `SESSION_COOKIE_
 | Page | Purpose |
 |------|---------|
 | `/admin/` | Dashboard — uptime, requests/min, cache stats, provider health, deep-think usage, reactor stats, DB size, "Clear all caches" |
-| `/admin/settings` | Live-editable: bot name, rate limit, message length cap, admin numbers, webhook secret. Restart-required: command prefix, provider API keys |
+| `/admin/settings` | Live-editable: bot name, rate limit, message length cap, WSB digest site options. Admin numbers, provider API keys, command prefix and webhook secret are set in `.env` and apply after `docker compose up -d` |
 | `/admin/llm` | LLM provider config (incl. OpenRouter provider routing), reactor + natural-response, deep-think model, augmentation, tool-round cap |
 | `/admin/mcp` | Add / start / stop / delete MCP servers, view discovered tools (Pyodide auto-registered) |
 | `/admin/contexts` | Per-chat policy: command/MCP allow/deny, system prompt, LLM intent toggle, reactor / natural-response / deep-think / memory-writes flags |
 | `/admin/contexts/<id>` | Edit one context **and** manage its daily oracles (kind, schedule, offset/clock, weekdays-only, prompt) |
 | `/admin/contexts/<id>/memories` | Browse / add / edit / delete the per-context memory store rows |
 | `/admin/predictions` | Aggregate counters, per-context leaderboards, upcoming deadlines, recent feed; per-row "resolve now" / "override verdict" / "revert to pending" actions |
-| `/admin/users` | Map sender hashes → display names so attribution + memory subjects work without users typing their own name |
+| `/admin/media` | Request groups, Radarr / Sonarr / Emby connections, file swapping, which chats can search Emby, pending requests |
+| `/admin/users` | Map sender hashes → display names. People can set their own with `!name`; this page covers everyone else, and links one person's two accounts by giving both the same name |
 | `/admin/live` | Live event stream (SSE) — every inbound message, command result, reactor decision, prediction resolution, oracle post |
 
 ---
@@ -492,7 +497,7 @@ Configure once at `/admin/llm`. All values apply live — no restart.
 | Field | Notes |
 |-------|-------|
 | Enabled | Master on/off |
-| Base URL | Any OpenAI-compatible endpoint (`https://api.openai.com/v1`, `https://openrouter.ai/api/v1`, `https://api.groq.com/openai/v1`, `http://host:11434/v1` for Ollama, etc.) |
+| Base URL | Any OpenAI-compatible endpoint (`https://api.openai.com/v1`, `https://openrouter.ai/api/v1`, `https://api.groq.com/openai/v1`, `http://host.docker.internal:11434/v1` for Ollama on the same machine or `http://<LAN IP>:11434/v1` for another one, etc.). Single-word hostnames are refused |
 | Model | e.g. `gpt-4o-mini`, `anthropic/claude-haiku-4-5` (via OpenRouter), `llama3.1:8b` |
 | API key | Write-only field — once saved, the form shows "configured" and never echoes the value back |
 | Temperature, Max tokens, Timeout | Max tokens is the conversational budget used for ordinary chat |
@@ -500,7 +505,7 @@ Configure once at `/admin/llm`. All values apply live — no restart.
 | Conversation turns kept per user | Rolling window depth for `!ask` history |
 | Retention days | Auto-purge for both conversation history and group message logs. The feedback archive (`archive_messages` / `archive_feedback`, see `src/feedback_archive.py`) is never pruned; only a context Purge clears a chat from it |
 | Max tool-call rounds | Hard ceiling on chained tool calls per `!ask` (default 25). On cap-hit, the bot returns an honest "task incomplete" error with the tool sequence — never fabricates a summary from partial work |
-| Group chat context messages | When `!ask` runs in a group, add up to this many ambient messages newer than the bot's latest persisted turn. `0` disables both context injection and group-message recording |
+| Group chat context messages | When `!ask` runs in a group, add up to this many ambient messages newer than the question the bot last answered. `0` disables both context injection and group-message recording |
 | Augment these commands | Comma-separated list (e.g. `ta, tldr, earnings, news, economy, rating`). When a listed command succeeds, the LLM appends a brief plain-language interpretation. Respects per-context policy |
 | Augmentation prompt | Instruction template for augmentation calls |
 | Ask command alias | Adds an extra alias for `!ask` (the canonical name always works too) |
@@ -517,7 +522,7 @@ Deep-think gets its own block with separate base URL / API key / model / tempera
 - The configured (or per-context) system prompt + persona
 - **Always** the current UTC + ET time with weekday — so the model never has to guess "now"
 - Per-context conversation history. In groups, user turns prefix `[Name, time ago]` (or `[...4137, time ago]` for unregistered users) and the bot's own past replies prefix `[to Name, time ago]` so question/answer pairing across speakers is unambiguous
-- Optional `<group_context>` block — the ambient-message delta since this bot's newest persisted turn, capped by the configured window. Older room chatter does not repeat on every request
+- Optional `<group_context>` block — the ambient-message delta since the question this bot last answered, capped by the configured window. Older room chatter does not repeat on every request
 - All bot commands the context allows, as `bot__<name>` tools
 - A fixed MCP broker pair: `mcp__discover` searches the allowed catalog and returns a small set of detailed schemas; `mcp__invoke` runs one exact discovered tool
 - Tweet URLs in the user's question are auto-expanded to `[@handle] tweet text` before sending
@@ -597,7 +602,7 @@ A polymarket-style on-chat prediction registry: anyone can log a dated claim, th
 
 ### Deadline parsing
 
-`<claim> by <date>`. Stock-shape claims (`TICKER above|below $price by date`) get a deterministic regex extraction; freeform claims fall through to an LLM extractor. Bare dates default to **21:00 UTC** (≈ post-NY-close). `EOD` / `EOM` / `EOW` and weekday names (`by Friday`) are handled explicitly. The parser also corrects `dateparser`'s "PREFER_DATES_FROM=future" year-bump bug: `April 29` said early on April 29 in UTC stays in this year rather than jumping to next April 29.
+`<claim> by <date>`. Stock-shape claims (`TICKER above|below $price by date`) get a deterministic regex extraction; freeform claims fall through to an LLM extractor. Dates and times are read in ET; bare dates default to **16:15 ET** (just after the NY close). `EOD` / `EOM` / `EOW` and weekday names (`by Friday`) are handled explicitly. The parser also corrects `dateparser`'s "PREFER_DATES_FROM=future" year-bump bug: `April 29` said early on April 29 stays in this year rather than jumping to next April 29.
 
 ### Resolution paths (consensus, not free-for-all)
 
@@ -610,7 +615,41 @@ A polymarket-style on-chat prediction registry: anyone can log a dated claim, th
 
 ### Leaderboard
 
-`!leaderboard` ranks chat members by accuracy on resolved (`right` + `wrong`) predictions. `unclear` and `expired` rows don't count. Sigil shows up on the leaderboard as its own row when it stakes via `predict_self`. The web view at `/admin/predictions` adds aggregate counters, per-context leaderboards, upcoming deadlines, and per-row admin actions (resolve-now via Sigil, override verdict + note, revert to pending).
+`!leaderboard` ranks chat members by accuracy on resolved (`right` + `wrong`) predictions, counting two extra misses for everyone, so a single lucky 1/1 ranks below 5/10. The percentage shown is the real one. `unclear` and `expired` rows don't count. Sigil shows up on the leaderboard as its own row when it stakes via `predict_self`. The web view at `/admin/predictions` adds aggregate counters, per-context leaderboards, upcoming deadlines, and per-row admin actions (resolve-now via Sigil, override verdict + note, revert to pending).
+
+---
+
+## Movie & TV Requests
+
+In the groups you pick on **Admin → Media**, plain messages (no `!`, no mention) go to Radarr, Sonarr and Emby. Everything on that page applies live.
+
+| Say | What happens |
+|-----|--------------|
+| "Dune part two and severance s2" | Adds and searches |
+| "get heat in 4K", "the director's cut of X", "X in French" | Finds a matching release and replaces the current file once it imports |
+| "severance s2e4 is corrupted", "no sound on Heat" | Same, avoiding every release already tried for it |
+| "this ep is missing" | Searches for it. If Radarr/Sonarr think it's already there, they recheck the disk and Emby rescans |
+| "is Heat on there?", "something funny under two hours?" | Answers from your Emby catalog, and never adds anything |
+
+Replying to an earlier message, or having just named the title, is enough for "this ep"; otherwise the bot asks which one.
+
+Reactions: 🔍 searching for another copy, ⏳ requested, ✅ on the server, ❓ not found or needs an answer, ⚠️ Radarr/Sonarr unreachable (retried).
+
+### Swapping files
+
+- **Set a recycle bin** in Radarr and Sonarr (Settings → Media Management). Without one, the replaced file is deleted for good.
+- The current file stays until the new one has imported. If the download fails, the bot tries another release, up to three in all.
+- Radarr and Sonarr won't import a file that isn't an upgrade, so the bot imports it by hand when that is the *only* objection and the file really is the resolution its release claimed. Anything else goes to the alert number, or the group if none is set.
+- "Add Heat in 1080p" leaves an existing 4K file alone; asking to replace it doesn't.
+- **Allow qualities outside the quality profile** lets "in 4K" work on a 1080p profile. Radarr/Sonarr may later replace a swapped file if their profile prefers something else.
+- Whole seasons are swapped as season packs, or episode by episode when only a few aren't in that version yet. Episodes already in it are left alone. A particular version of a show can only be requested once the show is in Sonarr.
+- Anyone in a request group can swap files. **Swap files on request** turns it off (reports of missing files still work).
+
+### Emby
+
+Add the URL, an API key (Dashboard → Advanced → API Keys) and the user to browse as. The bot sees exactly what that user can, so a non-admin user limited to the libraries you share is safest. Search stays off until a user is picked.
+
+Request groups can search automatically. Tick other groups or DMs to give Sigil and other bots the `media_library_search` tool there. The catalog is cached for 30 minutes.
 
 ---
 
@@ -751,10 +790,10 @@ Manage at `/admin/contexts`. Every chat (group or DM) can have its own:
 
 ### Auto-registration
 
-Groups auto-register a stub policy on the first message the bot sees there (so they show up in the admin list, ready to edit). DMs don't auto-register — they fall back to `default:dm` unless you explicitly add them.
+Groups auto-register a policy on the first message the bot sees there (so they show up in the admin list, ready to edit). DMs don't auto-register — they fall back to `default:dm` unless you explicitly add them.
 
 Two protected default rows always exist:
-- `default:group` — applies to any group without an explicit policy
+- `default:group` — copied to each new group when it registers; later edits to it don't reach groups already registered
 - `default:dm` — applies to any DM without an explicit policy
 
 ### Modes
@@ -767,7 +806,7 @@ Two protected default rows always exist:
 
 Gating is by canonical command name, so allowing `price` automatically allows `!p`, `!pr`, `$`. Bot tools are filtered before the request is built. MCP discovery and invocation enforce the same server policy at call time.
 
-New and auto-registered contexts start with an empty MCP allow-list. Existing
+New contexts start with an empty MCP allow-list, unless `default:group` says otherwise. Existing
 contexts retain their stored access mode. The context editor separates the
 schemas charged on every writer round (native tools plus the fixed broker) from
 the detailed MCP catalog loaded after discovery. Server selections are ignored
@@ -840,8 +879,8 @@ Comparing $MSFT and $GOOGL today
 | `COMMAND_PREFIX` | No | `!` | Command prefix |
 | `LOG_LEVEL` | No | `INFO` | Logging level |
 | `USER_RATE_LIMIT` | No | `30` | Max requests/min per user (live-editable) |
-| `MAX_MESSAGE_LENGTH` | No | `4000` | Reject inbound messages longer than this (live-editable) |
-| `ADMIN_NUMBERS` | No | — | Comma-separated phone numbers with admin privileges + 2FA recipient |
+| `MAX_MESSAGE_LENGTH` | No | `4000` | Refuse commands, DMs and mentions longer than this; other group messages are cut to it (live-editable) |
+| `ADMIN_NUMBERS` | No | — | Comma-separated phone numbers with admin privileges. The first one receives the 2FA code. A Signal UUID can be listed too, for people who hide their number |
 
 #### Provider API keys
 
@@ -862,7 +901,7 @@ Comparing $MSFT and $GOOGL today
 | `ADMIN_PASSWORD_HASH_PATH` | No | `data/admin_password.hash` (file) / `/app/admin_password.hash` (in-container) | Override hash file path |
 | `FLASK_SECRET_KEY` | Required for admin UI | — | Sign session cookies. Generate with `python -m src.admin_setup` |
 | `SESSION_COOKIE_SECURE` | No | `false` | Set `true` when behind HTTPS |
-| `WEBHOOK_SECRET` | No | — | If set, `/webhook` requires `X-Webhook-Secret: <value>` header |
+| `WEBHOOK_SECRET` | No | — | If set, `/webhook` requires it, as an `X-Webhook-Secret` header or `?secret=` (which compose adds to signal-api's URL). Letters and digits only. Set it when `ADMIN_BIND_HOST` is not loopback |
 | `ADMIN_BIND_HOST` | No | `127.0.0.1` (compose) | Interface to bind admin UI port to. Set `0.0.0.0` for LAN |
 
 LLM, MCP server, and per-context settings are managed entirely in the web UI — no env vars.
@@ -887,12 +926,12 @@ Providers are tried in priority order. When one is rate-limited, the next is use
 | Data Type | TTL |
 |-----------|-----|
 | Intraday quotes | 60 seconds |
-| Daily quotes | 5 minutes |
+| Daily quotes | 60 seconds |
 | Charts | 5 minutes |
 | News | 10 minutes |
 | Fundamentals | 1 hour |
 | Earnings | 1 hour |
-| Historical data | 24 hours |
+| Historical data | 10 minutes (60 seconds for intraday bars) |
 
 ---
 

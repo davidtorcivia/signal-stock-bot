@@ -7,10 +7,13 @@ and comes back when it closes, so no other trade can spend money pledged
 against an obligation, and equity still counts it.
 """
 
+import datetime as dt
 import tempfile
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
+import aiosqlite
 import pytest
 
 from src.paper_portfolio import (
@@ -748,6 +751,97 @@ async def test_settlement_leaves_an_unquotable_short_open(store):
     assert stats["settled"] == 0
     assert stats["errors"] == 1
     assert await store.get_option_position(CTX, "ACME991231P00100000") is not None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("spot, outcome", [
+    (98.0, "short settled ITM — paid $200.00, $10,000.00 collateral released"),
+    (105.0, "short expired worthless — kept the premium, "
+            "$10,000.00 collateral released"),
+])
+async def test_short_settlement_says_what_happened_to_the_cash(
+    store, spot, outcome,
+):
+    from src.paper_portfolio_executor import PaperPortfolioExecutor
+    from src.paper_portfolio_orders import OrdersWorker
+
+    class _Quotes:
+        async def get_quote(self, symbol):
+            return SimpleNamespace(price=spot)
+
+        async def get_split_dates(self, symbol):
+            return []
+
+    await _write_put(
+        store, strike=100.0, qty=1, premium=2.0, expiration=time.time() - 60,
+    )
+    stats = await PaperPortfolioExecutor(store, _Quotes()).settle_expired_options()
+    [settlement] = stats["settlements"]
+    assert outcome in OrdersWorker._format_settlement(settlement)
+    prompt = OrdersWorker._build_settlement_prompt([settlement])
+    assert outcome in prompt
+    assert "returned to cash" not in prompt
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("days_ago, settled", [
+    (5, 0),   # split while the contract was held
+    (40, 1),  # split long before it was opened
+])
+async def test_a_contract_is_not_settled_across_a_split(
+    store, caplog, days_ago, settled,
+):
+    """A $100-strike put against a post-10:1 price of $10 would cost the
+    writer $9,000 that was never owed."""
+    from src.paper_portfolio_executor import PaperPortfolioExecutor
+
+    class _Yahoo:
+        async def get_quote(self, symbol):
+            return SimpleNamespace(price=10.0)
+
+        async def get_split_dates(self, symbol):
+            return [dt.date.today() - dt.timedelta(days=days_ago)]
+
+    await _write_put(
+        store, strike=100.0, qty=1, premium=2.0, expiration=time.time() - 60,
+    )
+    async with aiosqlite.connect(store.db_path) as db:
+        await db.execute(
+            "UPDATE option_trades SET ts = ?", (time.time() - 20 * DAY,),
+        )
+        await db.commit()
+    ex = PaperPortfolioExecutor(store, _Yahoo())
+    assert (await ex.settle_expired_options())["settled"] == settled
+    assert (await ex.settle_expired_options())["settled"] == 0
+    held = await store.get_option_position(CTX, "ACME991231P00100000")
+    assert (held is None) is bool(settled)
+    assert caplog.text.count("NOT settling") == (0 if settled else 1)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("splits, settled", [
+    ("since", 0),    # split while held: a missed quote must not write it off
+    ("unknown", 0),  # can't tell yet
+    ([], 1),         # a dead ticker is still cleaned up
+])
+async def test_missed_quote_does_not_write_off_a_contract_held_for_a_split(
+    store, splits, settled,
+):
+    from src.paper_portfolio_executor import PaperPortfolioExecutor
+
+    class _Yahoo(_StubProviders):
+        async def get_split_dates(self, symbol):
+            if splits == "unknown":
+                raise RuntimeError("offline")
+            return splits and [dt.date.today() + dt.timedelta(days=1)]
+
+    await store.buy_option(
+        CTX, contract_symbol="ACME991231C00100000", underlying="ACME",
+        option_type="call", strike=100.0, expiration=time.time() - 2 * DAY,
+        qty=1, premium=2.0,
+    )
+    stats = await PaperPortfolioExecutor(store, _Yahoo()).settle_expired_options()
+    assert stats["settled"] == settled
 
 
 # ── one row, one collateral basis ──────────────────────────────────────────

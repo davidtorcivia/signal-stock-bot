@@ -264,7 +264,7 @@
     {% block head %}{% endblock %}
 </head>
 <body>
-{% if session.get("authenticated") %}
+{% if logged_in %}
 {% set nav = [
     ("Overview", [
         ("admin.dashboard", "Dashboard", "M3 13h8V3H3zm10 8h8V11h-8zM3 21h8v-6H3zm10-18v6h8V3z"),

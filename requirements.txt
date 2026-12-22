@@ -1,10 +1,12 @@
-# Core dependencies
-flask>=3.0
-aiohttp>=3.9
+# Core dependencies. Upper bounds keep a rebuild from pulling in a new major
+# version by surprise; raise them deliberately. yfinance stays open because Yahoo
+# changes regularly need its newest release.
+flask>=3.0,<4
+aiohttp>=3.9,<4
 aiosqlite>=0.19.0
 yfinance>=0.2.40
 pyyaml>=6.0
-websockets>=12.0
+websockets>=12.0,<18
 
 # HTML parsing for the WSB digest scraper (Redlib frontend). Pure-Python bs4
 # with the lxml backend; both ship as wheels (no system build deps needed).
@@ -15,11 +17,11 @@ lxml>=5.0
 matplotlib>=3.8
 mplfinance>=0.12.9b7
 six>=1.16  # mplfinance imports six.moves but does not declare it
-pandas>=2.0
-numpy>=1.24
+pandas>=2.0,<4
+numpy>=1.24,<3
 
 # Production server
-gunicorn>=21.0
+gunicorn>=21.0,<28
 
 # For development
 python-dotenv>=1.0
@@ -41,7 +43,7 @@ pandas_market_calendars>=5.0
 bcrypt>=4.0
 
 # MCP client — connects to stdio/SSE/HTTP MCP servers
-mcp>=1.0
+mcp>=1.0,<3
 
 # uv / uvx for launching Python-based MCP servers from wheels/URLs
 uv>=0.4

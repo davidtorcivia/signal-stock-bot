@@ -58,6 +58,8 @@ class ToolCallLedger:
 
     by_call_id: dict[str, tuple[str, str]] = field(default_factory=dict)
     by_fingerprint: dict[str, str] = field(default_factory=dict)
+    # Fingerprints whose result goes stale once a mutation succeeds.
+    state_reads: set[str] = field(default_factory=set)
 
     def lookup(
         self, *, call_id: str, name: str, arguments: Any,
@@ -79,9 +81,20 @@ class ToolCallLedger:
         self, *, call_id: str, name: str, arguments: Any, content: str,
     ) -> None:
         fingerprint = tool_call_fingerprint(name, arguments)
-        self.by_fingerprint[fingerprint] = content
         if call_id:
             self.by_call_id[call_id] = (fingerprint, content)
+        # A failed call may work on an identical retry, so it isn't reused.
+        if not tool_result_ok(content):
+            return
+        if is_durable_mutation(name, arguments):
+            # mcp__invoke counts as a mutation but can't touch bot state.
+            if name != "mcp__invoke":
+                for stale in self.state_reads:
+                    self.by_fingerprint.pop(stale, None)
+                self.state_reads.clear()
+        elif name in _STATE_READS:
+            self.state_reads.add(fingerprint)
+        self.by_fingerprint[fingerprint] = content
 
 
 # Parallelism is opt-in.  Unknown tools, generic MCP invocation, and anything
@@ -89,6 +102,7 @@ class ToolCallLedger:
 _READ_ONLY_TOOLS = frozenset({
     "mcp__discover",
     "recall",
+    "media_library_search",
     "portfolio_status",
     "portfolio_options_chain",
     "portfolio_option_quote",
@@ -130,6 +144,18 @@ _READ_ONLY_TOOLS = frozenset({
     "bot__rvol",
 })
 
+# Reads of the bot's own state, which its mutations can change mid-request.
+_STATE_READS = frozenset({
+    "recall",
+    "portfolio_status",
+    "portfolio_journal_read",
+    "bot__portfolio",
+    "bot__pnl",
+    "bot__trades",
+    "bot__predictions",
+    "bot__leaderboard",
+})
+
 _DURABLE_MUTATIONS = frozenset({
     "remember",
     "forget",
@@ -149,11 +175,26 @@ _DURABLE_MUTATIONS = frozenset({
     "bot__watch",
     "bot__alert",
     "bot__tip",
+    "bot__name",
     "bot__predict",
     "bot__resolve",
     "bot__admin",
     "bot__cache",
 })
+
+
+# Notes the bot keeps for itself. Losing sight of one costs nothing, so these
+# alone don't justify a reply when the model fails mid-request.
+_BOOKKEEPING_TOOLS = frozenset({"remember", "portfolio_journal_append"})
+
+
+DONE_NOTE_HEADER = "Done, but I couldn't write it up:"
+
+
+def _done_note(done: list[str]) -> str:
+    if not done:
+        return ""
+    return f"{DONE_NOTE_HEADER}\n" + "\n".join(done)
 
 
 def is_read_only_tool(name: str) -> bool:
@@ -323,6 +364,8 @@ class ToolLoopOutcome:
     calls: int = 0
     parallel_batches: int = 0
     stop_reason: str = "complete"
+    # Plain account of the changes made, for when the model wrote nothing.
+    done_note: str = ""
 
 
 class DurableToolLedger:
@@ -621,6 +664,7 @@ class ToolLoopRuntime:
         total_out = 0
         call_count = 0
         parallel_batches = 0
+        done: list[str] = []
         started = time.monotonic()
 
         for round_idx in range(self.max_rounds):
@@ -628,14 +672,26 @@ class ToolLoopRuntime:
                 reason = f"the {self.wall_timeout_seconds:.0f}s wall-clock budget expired"
                 content, t_in, t_out = await self._finalize(
                     messages=messages, chat=chat, reason=reason,
-                    fallback=incomplete_fallback,
+                    fallback=_done_note(done) or incomplete_fallback,
                 )
                 return ToolLoopOutcome(
                     content, tool_history, total_in + t_in, total_out + t_out,
                     round_idx, call_count, parallel_batches, "wall_timeout",
+                    _done_note(done),
                 )
 
-            assistant = await chat(messages, tools)
+            try:
+                assistant = await chat(messages, tools)
+            except Exception:
+                # An error here would invite a retry that repeats the change.
+                if not done:
+                    raise
+                logger.exception("LLM call failed after tools changed state")
+                return ToolLoopOutcome(
+                    _done_note(done), tool_history, total_in, total_out,
+                    round_idx, call_count, parallel_batches, "llm_error",
+                    _done_note(done),
+                )
             total_in += int(assistant.pop("_dt_tokens_in", 0) or 0)
             total_out += int(assistant.pop("_dt_tokens_out", 0) or 0)
             messages.append(assistant)
@@ -645,6 +701,7 @@ class ToolLoopRuntime:
                 return ToolLoopOutcome(
                     content or empty_response, tool_history, total_in, total_out,
                     round_idx + 1, call_count, parallel_batches, "complete",
+                    _done_note(done),
                 )
 
             remaining = self.max_calls - call_count
@@ -660,6 +717,18 @@ class ToolLoopRuntime:
                     durable_ledger=durable_ledger, source_key=source_key,
                 )
                 parallel_batches += int(parallel)
+            for call, result in zip(executable, results):
+                name = tool_call_name(call)
+                if (
+                    result.ok
+                    and is_durable_mutation(name, parse_tool_arguments(call))
+                    and name != "mcp__invoke"
+                    and name not in _BOOKKEEPING_TOOLS
+                ):
+                    line = str(json.loads(result.message["content"]).get("data") or "")
+                    # "(... unavailable)" style results changed nothing.
+                    if line and line[0] != "(" and line not in done:
+                        done.append(line)
             for call in skipped:
                 name = tool_call_name(call)
                 results.append(ToolExecution({
@@ -697,20 +766,22 @@ class ToolLoopRuntime:
                 )
                 content, t_in, t_out = await self._finalize(
                     messages=messages, chat=chat, reason=reason,
-                    fallback=incomplete_fallback,
+                    fallback=_done_note(done) or incomplete_fallback,
                 )
                 return ToolLoopOutcome(
                     content, tool_history, total_in + t_in, total_out + t_out,
                     round_idx + 1, call_count, parallel_batches,
                     "call_budget" if budget_exhausted else "stagnation",
+                    _done_note(done),
                 )
 
         reason = f"the {self.max_rounds}-round tool budget was exhausted"
         content, t_in, t_out = await self._finalize(
             messages=messages, chat=chat, reason=reason,
-            fallback=incomplete_fallback,
+            fallback=_done_note(done) or incomplete_fallback,
         )
         return ToolLoopOutcome(
             content, tool_history, total_in + t_in, total_out + t_out,
             self.max_rounds, call_count, parallel_batches, "round_budget",
+            _done_note(done),
         )

@@ -408,3 +408,80 @@ def test_gate_prompt_keeps_memory_and_meta_turns_on_notools():
     assert "do NOT return NOTOOLS" not in p
     assert "Questions about the conversation itself" in p
     assert "Never write notes saying a message, turn or context is missing" in p
+
+
+# ──────────────────────────────────────────────────────────────────
+# think(): context budget and daily caps
+# ──────────────────────────────────────────────────────────────────
+
+
+@pytest.fixture
+def answering_client(store: SettingsStore):
+    """A ready client that records the prompt instead of calling out."""
+    client = ToolBotClient(store, bot_id=1)
+    client.prompts = []
+
+    async def fake_loop(messages, **_kwargs):
+        client.prompts.append(messages[-1]["content"])
+        return "notes", [], 0, 0
+
+    client._run_tool_loop = fake_loop
+    return client
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("budget,kept", [("20", True), ("0", False)])
+async def test_over_long_context_loses_its_start(
+    store, answering_client, budget, kept,
+):
+    store.set("deep_think_context_max_chars", budget)
+    await answering_client.think("q", context="old chatter " * 50 + "peanut allergy")
+    prompt = answering_client.prompts[0]
+    assert ("peanut allergy" in prompt) is kept
+    assert prompt.count("old chatter") <= 1
+
+
+@pytest.mark.asyncio
+async def test_daily_cap_lifts_the_next_day(store, answering_client):
+    store.set("deep_think_caps_enabled", "1")
+    store.set("deep_think_user_daily_cap", "1")
+    assert await answering_client.think("q", user_hash="u") == "notes"
+    assert "daily cap" in await answering_client.think("q", user_hash="u")
+
+    answering_client._utc_date = lambda: "2999-01-01"
+    assert await answering_client.think("q", user_hash="u") == "notes"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("notes", ["", "Set it."])
+async def test_tool_models_changes_survive_a_failed_writer(store, notes):
+    """Otherwise the person asks again and gets a second alert."""
+    client = ToolBotClient(store, bot_id=1)
+    replies = [
+        {"role": "assistant", "content": "", "tool_calls": [{
+            "id": "1", "type": "function",
+            "function": {"name": "bot__alert", "arguments": "{}"},
+        }]},
+        {"role": "assistant", "content": notes},
+    ]
+
+    async def chat(*_args, **_kwargs):
+        return replies.pop(0)
+
+    async def dispatch(call, messages, *_a, **_k):
+        messages.append({
+            "role": "tool", "tool_call_id": call["id"], "name": "bot__alert",
+            "content": "Alert #1 set",
+        })
+
+    client._chat_call = chat
+    client._dispatch_tool_call = dispatch
+    ctx = _ctx(Bot(id=1, slug="sigil", display_name="Sigil"))
+    content, *_ = await client._run_tool_loop(
+        messages=[{"role": "user", "content": "x"}],
+        tools=[{"type": "function", "function": {"name": "bot__alert"}}],
+        caller_ctx=ctx, attachments=[], cfg={"max_tool_rounds": 3},
+        sender_tail="1", group_id="!G",
+    )
+    assert "Alert #1 set" in ctx.done_note
+    assert notes in content and (notes or "Alert #1 set" in content)

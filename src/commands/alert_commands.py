@@ -4,9 +4,17 @@ Alert command for price notifications.
 Provides: !alert
 """
 
+import re
+
 from .base import BaseCommand, CommandContext, CommandResult
 from ..database import AlertsDB, hash_phone
-from ..providers import ProviderManager
+from ..providers import ProviderManager, SymbolNotFoundError
+
+_CONDITIONS = {
+    "above": "above", "over": "above", ">": "above", ">=": "above",
+    "below": "below", "under": "below", "<": "below", "<=": "below",
+    "change": "change_pct",
+}
 
 
 class AlertCommand(BaseCommand):
@@ -91,7 +99,8 @@ class AlertCommand(BaseCommand):
     
     async def _add_alert(self, ctx: CommandContext, user_hash: str) -> CommandResult:
         """Add a new price alert."""
-        args = ctx.args
+        # "AAPL>200" and "AAPL >200" read the same as "AAPL > 200"
+        args = re.sub(r"([<>]=?)", r" \1 ", " ".join(ctx.args)).split()
         
         if len(args) < 3:
             return CommandResult.error(
@@ -102,27 +111,29 @@ class AlertCommand(BaseCommand):
         # Parse arguments
         from ..utils import resolve_symbol
         symbol, _ = await resolve_symbol(args[0])
-        condition = args[1].lower()
+        condition = _CONDITIONS.get(args[1].lower())
         
         try:
-            value = float(args[2].replace("$", "").replace("%", ""))
+            value = float(re.sub(r"[$%,]", "", args[2]))
         except ValueError:
             return CommandResult.error(f"Invalid value: {args[2]}")
         
         # Validate condition
-        if condition not in ("above", "below", "change"):
+        if condition is None:
             return CommandResult.error(
-                "Condition must be: above, below, or change\n"
+                "Condition must be: above (or >), below (or <), or change\n"
                 "Example: !alert AAPL above 200"
             )
-        
-        if condition == "change":
-            condition = "change_pct"
         
         # Get current price for reference
         try:
             quote = await self.providers.get_quote(symbol)
             current_price = quote.price
+        except SymbolNotFoundError:
+            return CommandResult.error(
+                f"I can't get a price for {symbol}, so no alert was set. "
+                "Check the ticker and try again."
+            )
         except Exception:
             current_price = None
         

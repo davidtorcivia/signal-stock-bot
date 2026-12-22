@@ -115,8 +115,8 @@ def test_edit_page_round_trip_hides_key(tmp_path):
                            context_registry=reg, bot_registry=bots)
     app.url_build_error_handlers.append(lambda *_: "#")  # MCP routes unwired
     c = app.test_client()
-    with c.session_transaction() as s:
-        s["authenticated"] = True
+    from tests.admin_login import log_in
+    log_in(c)
     page = c.get(f"/admin/contexts/{pid}").get_data(as_text=True)
     assert "g-key" not in page and "gemini-x" in page
     parser = _FormFields()

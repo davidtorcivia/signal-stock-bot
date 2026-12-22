@@ -190,8 +190,68 @@ class TestSearchMerge:
         result = await cmd.execute(_ctx(["government", "shutdown"]))
         assert "no exact match" in result.text
 
+    @pytest.mark.asyncio
+    async def test_a_year_picks_the_event_and_keeps_the_series(self, monkeypatch):
+        """The series is just "Presidential election"; the year is only in
+        its events."""
+        cmd = KalshiCommand()
+
+        async def fake_catalog():
+            return [{"ticker": "KXPRES", "title": "Presidential election"}]
+
+        async def fake_index():
+            return []
+
+        async def fake_series_events(_ticker):
+            return [
+                _event("Presidential election in France 2027", [_market(last_price=50)], ticker="KXPRES-27"),
+                _event("Presidential election 2028", [_market(last_price=20)], ticker="KXPRES-28"),
+            ]
+
+        monkeypatch.setattr(cmd, "_series_catalog", fake_catalog)
+        monkeypatch.setattr(cmd, "_event_index", fake_index)
+        monkeypatch.setattr(cmd, "_events_for_series", fake_series_events)
+
+        got, exact = await cmd._search("election 2028", 5)
+        assert [e["event_ticker"] for e in got] == ["KXPRES-28", "KXPRES-27"]
+        assert exact
+        got, exact = await cmd._search("election 2032", 5)
+        assert len(got) == 2 and not exact
+
+    @pytest.mark.asyncio
+    async def test_a_strike_matches_however_the_commas_fall(self, monkeypatch):
+        cmd = KalshiCommand()
+        _no_series(monkeypatch, cmd)
+
+        async def fake_index():
+            return [_event("Bitcoin in 2026", [_market(yes_sub_title="$150,000 or above")])]
+        monkeypatch.setattr(cmd, "_event_index", fake_index)
+        for typed in ("bitcoin 150000", "bitcoin 150,000", "bitcoin $150,000"):
+            _, exact = await cmd._search(typed, 5)
+            assert exact, typed
+
 
 class TestExecute:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("typed, searched", [
+        ("election 2028", ("election 2028", 5)),
+        ("world cup winner 2026", ("world cup winner 2026", 5)),
+        ("bitcoin above 100000 in 2026", ("bitcoin above 100000 in 2026", 5)),
+        ("shutdown 8", ("shutdown", 8)),
+        ("top 10 songs", ("top 10 songs", 5)),
+        ("shutdown -n 8", ("shutdown", 8)),
+    ])
+    async def test_only_a_small_last_number_is_a_count(self, typed, searched, monkeypatch):
+        cmd = KalshiCommand()
+        calls = []
+
+        async def fake_search(query, count):
+            calls.append((query, count))
+            return [], True
+        monkeypatch.setattr(cmd, "_search", fake_search)
+        await cmd.execute(_ctx(typed.split()))
+        assert calls == [searched]
+
     @pytest.mark.asyncio
     async def test_no_args_is_error(self):
         cmd = KalshiCommand()

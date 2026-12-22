@@ -62,8 +62,8 @@ class EarningsCommand(BaseCommand):
         if not ctx.args:
             return CommandResult.error(f"Usage: {self.usage}")
         
-        from ..utils import resolve_symbol
-        symbol, _ = await resolve_symbol(ctx.args[0])
+        from ..utils import join_names, resolve_symbol
+        symbol, _ = await resolve_symbol(join_names(ctx.args)[0])
         
         try:
             import yfinance as yf
@@ -169,8 +169,8 @@ class DividendCommand(BaseCommand):
         if not ctx.args:
             return CommandResult.error(f"Usage: {self.usage}")
         
-        from ..utils import resolve_symbol
-        symbol, _ = await resolve_symbol(ctx.args[0])
+        from ..utils import join_names, resolve_symbol
+        symbol, _ = await resolve_symbol(join_names(ctx.args)[0])
         
         try:
             import yfinance as yf
@@ -205,7 +205,8 @@ class DividendCommand(BaseCommand):
             ]
             
             if div_yield:
-                lines.append(f"Yield: {div_yield*100:.2f}%")
+                # Already a percentage, unlike payoutRatio below
+                lines.append(f"Yield: {div_yield:.2f}%")
             
             if div_rate:
                 lines.append(f"Annual Rate: ${div_rate:.2f}")

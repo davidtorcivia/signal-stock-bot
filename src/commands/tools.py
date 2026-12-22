@@ -48,7 +48,7 @@ class BotCommandTools:
 
     @staticmethod
     def _tool_schema(cmd: BaseCommand) -> dict:
-        desc = (cmd.description or cmd.name).strip()
+        desc = (cmd.tool_description or cmd.description or cmd.name).strip()
         usage = (cmd.usage or "").strip()
         if usage:
             desc = f"{desc}\nUsage example: {usage}"
@@ -113,6 +113,7 @@ class BotCommandTools:
             raw_message,
             caller_ctx.group_id,
             caller_ctx.policy,
+            addressed_bot=caller_ctx.bot,
         )
 
 

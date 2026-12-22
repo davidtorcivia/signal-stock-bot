@@ -6,6 +6,7 @@ import pytest
 from src.llm import anthropic_backend
 from src.llm.client import LLMClient
 from src.llm.transcript import ActiveContext, reset_active, set_active
+from tests.admin_login import log_in
 from tests.test_llm_persona import FakeStore
 
 KEYED = {(1, "writer", "anthropic_api_key"): "sk-test"}
@@ -291,8 +292,7 @@ def test_dashboard_renders(tmp_path, monkeypatch):
             signal_handler=None, loop=loop, admin_phone="+1",
         )
         client = app.test_client()
-        with client.session_transaction() as s:
-            s["authenticated"] = True
+        log_in(client)
         resp = client.get("/admin/")
         assert resp.status_code == 200, resp.data[:500]
         assert b"Claude spend" in resp.data
@@ -301,8 +301,8 @@ def test_dashboard_renders(tmp_path, monkeypatch):
 
 
 def test_mute_key_not_on_settings_form():
-    from src.settings_store import LIVE_KEYS, RESTART_KEYS
-    assert anthropic_backend.MUTE_KEY not in LIVE_KEYS | RESTART_KEYS
+    from src.settings_store import LIVE_KEYS
+    assert anthropic_backend.MUTE_KEY not in LIVE_KEYS
 
 
 def test_time_stamp_is_pinned_per_inbound_message():

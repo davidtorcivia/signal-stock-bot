@@ -104,7 +104,8 @@ class NewsCommand(BaseCommand):
         count = 5  # Default
         show_sentiment = False
         
-        for arg in ctx.args:
+        from ..utils import join_names, resolve_symbol
+        for arg in join_names(ctx.args):
             lower_arg = arg.lower()
             if lower_arg in ('-sentiment', '--sentiment', '-s'):
                 show_sentiment = True
@@ -124,7 +125,6 @@ class NewsCommand(BaseCommand):
         else:
             is_market = False
         
-        from ..utils import resolve_symbol
         symbol, resolved_name = await resolve_symbol(symbol)
         
         try:

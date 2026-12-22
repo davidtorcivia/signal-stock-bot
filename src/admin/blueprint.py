@@ -11,13 +11,14 @@ import logging
 import os.path
 import re
 import socket
+import sqlite3
 import time
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 from typing import Optional
 from urllib.parse import urlparse
 
-from flask import Blueprint, Flask, Response, abort, flash, jsonify, redirect, render_template, request, session, url_for
+from flask import Blueprint, Flask, Response, abort, current_app, flash, jsonify, redirect, render_template, request, session, url_for
 
 from ..bots import Bot, BotRegistry
 from ..bots.models import (
@@ -37,11 +38,13 @@ from ..llm.mcp_broker import (
     MCP_DISCOVER_NAME,
     MCP_INVOKE_NAME,
 )
-from ..settings_store import ALLOWED_KEYS, LIVE_KEYS, RESTART_KEYS, SettingsStore
+from ..settings_store import ALLOWED_KEYS, LIVE_KEYS, SettingsStore
 from .auth import (
     SESSION_LIFETIME_SECONDS,
+    AdminSessions,
     admin_required,
     csrf_token,
+    is_logged_in,
     register_auth_routes,
     verify_csrf,
 )
@@ -90,8 +93,10 @@ def create_admin_blueprint(
 
     app.permanent_session_lifetime = timedelta(seconds=SESSION_LIFETIME_SECONDS)
 
+    sessions = app.extensions["admin_sessions"] = AdminSessions()
     register_auth_routes(
         bp,
+        sessions=sessions,
         password_hash=password_hash,
         signal_handler=signal_handler,
         loop=loop,
@@ -184,10 +189,10 @@ def create_admin_blueprint(
             loop=loop,
         )
 
-    # Make csrf_token available to every rendered template in this blueprint.
+    # Make csrf_token and the login state available to every rendered template in this blueprint.
     @bp.context_processor
     def inject_csrf():
-        return {"csrf_token": csrf_token}
+        return {"csrf_token": csrf_token, "logged_in": is_logged_in()}
 
     # Expose the set of registered admin endpoints so base.html's nav can
     # gate links on whether the route actually exists. Without this,
@@ -233,7 +238,6 @@ _DB_TABLES_FOR_DASH = (
 def _collect_db_stats(db_path: str) -> dict:
     """Synchronous SQLite probe for the dashboard. Light queries only."""
     import os
-    import sqlite3
 
     out = {"path": db_path, "size_bytes": 0, "size_human": "0 B", "counts": {}}
     try:
@@ -432,14 +436,15 @@ def _register_dashboard_routes(
                     _apply_settings_form(settings_store, request.form)
                     saved = True
                 except ValueError as e:
-                    error = str(e)
+                    error = f"{e}. Nothing was saved."
 
         values = _collect_setting_values(settings_store)
+        if error:
+            _show_submitted(values, request.form)
         return render_template(
             "settings.html",
             values=values,
             live_keys=sorted(LIVE_KEYS - JEV_DEFAULTS.keys()),
-            restart_keys=sorted(RESTART_KEYS),
             saved=saved,
             error=error,
         )
@@ -530,7 +535,7 @@ LLM_DEFAULTS = {
     "llm_max_tokens": 1000,
     "llm_extended_max_tokens": 1000,
     "llm_timeout_seconds": 30,
-    "llm_history_turns": 6,
+    "llm_history_turns": 12,
     "llm_retention_days": 7,
     "llm_max_tool_rounds": 25,
     "group_context_messages": 0,
@@ -582,6 +587,17 @@ LLM_DEFAULTS = {
 }
 
 
+_NOTHING_SAVED = "Nothing was saved. API keys have to be typed again."
+
+
+def _show_submitted(values: dict, form) -> None:
+    """Put what was just typed back on a page that is showing an error, so
+    the corrected save doesn't restore the old text. API keys stay blank."""
+    for key in values:
+        if key in form and not _is_secret_key(key):
+            values[key] = form.get(key)
+
+
 def _register_llm_routes(bp: Blueprint, *, settings_store: SettingsStore) -> None:
     @bp.route("/llm", methods=["GET", "POST"])
     @admin_required
@@ -597,7 +613,7 @@ def _register_llm_routes(bp: Blueprint, *, settings_store: SettingsStore) -> Non
                     _apply_llm_form(settings_store, request.form)
                     saved = True
                 except ValueError as e:
-                    error = str(e)
+                    error = f"{e}. {_NOTHING_SAVED}"
 
         values = {}
         for key in LLM_KEYS:
@@ -610,6 +626,8 @@ def _register_llm_routes(bp: Blueprint, *, settings_store: SettingsStore) -> Non
         values["deep_think_api_key"] = ""
         jev_api_key_set = bool(values.get("jev_api_key"))
         values["jev_api_key"] = ""
+        if error:
+            _show_submitted(values, request.form)
 
         return render_template(
             "llm.html",
@@ -624,7 +642,8 @@ def _register_llm_routes(bp: Blueprint, *, settings_store: SettingsStore) -> Non
 
 def _apply_llm_form(store: SettingsStore, form) -> None:
     """Persist LLM form values with schema-aware coercion."""
-    import json
+    # Validate everything before writing anything: no partial saves.
+    updates: dict[str, object] = {}
 
     bool_keys = {
         "jev_enabled",
@@ -671,7 +690,7 @@ def _apply_llm_form(store: SettingsStore, form) -> None:
             # Same masked-input pattern for both API keys.
             submitted = form.get(key, "").strip()
             if submitted:
-                store.set(key, submitted)
+                updates[key] = submitted
             continue
 
         raw = form.get(key, "").strip()
@@ -680,14 +699,14 @@ def _apply_llm_form(store: SettingsStore, form) -> None:
             _validate_outbound_base_url(key, raw)
 
         if key in bool_keys:
-            store.set(key, raw.lower() in ("1", "true", "yes", "on"))
+            updates[key] = raw.lower() in ("1", "true", "yes", "on")
             continue
 
         if key in int_keys:
             if not raw:
                 continue
             try:
-                store.set(key, int(raw))
+                updates[key] = int(raw)
             except ValueError:
                 raise ValueError(f"{key} must be an integer") from None
             continue
@@ -696,7 +715,7 @@ def _apply_llm_form(store: SettingsStore, form) -> None:
             if not raw:
                 continue
             try:
-                store.set(key, float(raw))
+                updates[key] = float(raw)
             except ValueError:
                 raise ValueError(f"{key} must be a number") from None
             continue
@@ -710,11 +729,14 @@ def _apply_llm_form(store: SettingsStore, form) -> None:
                     raise ValueError(f"{key} is not valid JSON: {e.msg}") from None
                 if not isinstance(parsed, dict):
                     raise ValueError(f"{key} must be a JSON object (e.g. {{\"key\": \"value\"}})")
-            store.set(key, raw)
+            updates[key] = raw
             continue
 
         # Strings (base URL, model, command name, system prompt)
-        store.set(key, raw)
+        updates[key] = raw
+
+    for key, value in updates.items():
+        store.set(key, value)
 
 
 # ---------------------------------------------------------------------------
@@ -898,15 +920,13 @@ def _form_to_bot(form, *, existing: Optional[Bot]) -> Bot:
     )
 
 
-def _apply_bot_llm_form(
-    store: SettingsStore, bot_id: int, form
-) -> None:
-    """Persist per-bot, per-role overrides. Each input is named
-    `<role>__<key>` to avoid colliding with the identity fields. Empty
-    values DELETE the corresponding bot-scoped row so the resolver
-    falls back to the global setting on next read."""
-    import json as _json
-
+def _parse_bot_llm_form(form) -> dict[tuple[str, str], object]:
+    """Read per-bot, per-role overrides as {(role, key): value}. Each input
+    is named `<role>__<key>` to avoid colliding with the identity fields.
+    None means "delete the bot-scoped row" so the resolver falls back to the
+    global setting. Raises ValueError without writing anything, so callers
+    run it before they save the bot itself."""
+    updates: dict[tuple[str, str], object] = {}
     for role, fields in _BOT_LLM_FIELDS.items():
         for key, kind in fields:
             field = f"{role}__{key}"
@@ -918,18 +938,18 @@ def _apply_bot_llm_form(
                 # uses the explicit "clear" button which posts
                 # `<role>__<key>__clear=1`.
                 if form.get(f"{field}__clear", "").strip() in ("1", "true", "yes", "on"):
-                    store.delete_bot(bot_id, role, key)
+                    updates[role, key] = None
                 elif raw:
-                    store.set_bot(bot_id, role, key, raw)
+                    updates[role, key] = raw
                 continue
             if not raw:
                 # Blank string for any non-secret field clears the
                 # bot-scoped row → fall back to global on next read.
-                store.delete_bot(bot_id, role, key)
+                updates[role, key] = None
                 continue
             if kind == "int":
                 try:
-                    store.set_bot(bot_id, role, key, int(raw))
+                    updates[role, key] = int(raw)
                 except ValueError:
                     raise ValueError(
                         f"{field} must be an integer (got {raw!r})"
@@ -937,7 +957,7 @@ def _apply_bot_llm_form(
                 continue
             if kind == "float":
                 try:
-                    store.set_bot(bot_id, role, key, float(raw))
+                    updates[role, key] = float(raw)
                 except ValueError:
                     raise ValueError(
                         f"{field} must be a number (got {raw!r})"
@@ -945,8 +965,8 @@ def _apply_bot_llm_form(
                 continue
             if kind == "json":
                 try:
-                    parsed = _json.loads(raw)
-                except _json.JSONDecodeError as e:
+                    parsed = json.loads(raw)
+                except json.JSONDecodeError as e:
                     raise ValueError(
                         f"{field} is not valid JSON: {e.msg}"
                     ) from None
@@ -954,13 +974,38 @@ def _apply_bot_llm_form(
                     raise ValueError(
                         f"{field} must be a JSON object"
                     )
-                store.set_bot(bot_id, role, key, raw)
+                updates[role, key] = raw
                 continue
             if key == "base_url":
                 # Same SSRF guard as the global llm_base_url /
                 # deep_think_base_url settings.
                 _validate_outbound_base_url(field, raw)
-            store.set_bot(bot_id, role, key, raw)
+            updates[role, key] = raw
+    return updates
+
+
+def _save_bot_llm(
+    store: SettingsStore, bot_id: int, updates: dict[tuple[str, str], object]
+) -> None:
+    for (role, key), value in updates.items():
+        if value is None:
+            store.delete_bot(bot_id, role, key)
+        else:
+            store.set_bot(bot_id, role, key, value)
+
+
+def _show_submitted_bot(values: dict, bot_settings: dict, form) -> None:
+    """`_show_submitted` for the bot form, whose unticked checkboxes are
+    absent from the submission."""
+    for key, current in values.items():
+        if isinstance(current, bool):
+            values[key] = form.get(key, "").lower() in ("1", "true", "yes", "on")
+        else:
+            values[key] = form.get(key, current)
+    for role, fields in _BOT_LLM_FIELDS.items():
+        for key, kind in fields:
+            if kind != "secret":
+                bot_settings["fields"][role][key] = form.get(f"{role}__{key}", "")
 
 
 def _bot_llm_values(
@@ -1078,13 +1123,16 @@ def _register_bots_routes(
             else:
                 try:
                     new_bot = _form_to_bot(request.form, existing=None)
+                    llm_updates = _parse_bot_llm_form(request.form)
                     new_id = _run_on_loop(loop, registry.upsert(new_bot))
-                    _apply_bot_llm_form(settings_store, new_id, request.form)
+                    _save_bot_llm(settings_store, new_id, llm_updates)
                     _refresh_pool()
                     return redirect(url_for("admin.bots_edit", bot_id=new_id))
                 except ValueError as e:
-                    error = str(e)
-            defaults = {k: request.form.get(k, defaults[k]) for k in defaults}
+                    error = f"{e}. {_NOTHING_SAVED}"
+                except sqlite3.IntegrityError:
+                    error = f"A bot with this slug already exists. {_NOTHING_SAVED}"
+            _show_submitted_bot(defaults, bot_settings, request.form)
         return render_template(
             "bots_form.html",
             is_new=True,
@@ -1111,12 +1159,15 @@ def _register_bots_routes(
             else:
                 try:
                     updated = _form_to_bot(request.form, existing=bot)
+                    llm_updates = _parse_bot_llm_form(request.form)
                     _run_on_loop(loop, registry.upsert(updated))
-                    _apply_bot_llm_form(settings_store, bot_id, request.form)
+                    _save_bot_llm(settings_store, bot_id, llm_updates)
                     _refresh_pool()
                     return redirect(url_for("admin.bots_edit", bot_id=bot_id))
                 except ValueError as e:
-                    error = str(e)
+                    error = f"{e}. {_NOTHING_SAVED}"
+                except sqlite3.IntegrityError:
+                    error = f"A bot with this slug already exists. {_NOTHING_SAVED}"
 
         bot_settings = _bot_llm_values(settings_store, bot_id=bot_id)
         values = {
@@ -1137,6 +1188,8 @@ def _register_bots_routes(
             "deep_think_enabled": bot.deep_think_enabled,
             "routing_blurb": bot.routing_blurb or "",
         }
+        if error:
+            _show_submitted_bot(values, bot_settings, request.form)
         return render_template(
             "bots_form.html",
             is_new=False,
@@ -1532,6 +1585,8 @@ def _is_secret_key(key: str) -> bool:
 
 def _apply_settings_form(store: SettingsStore, form) -> None:
     """Persist form values, coercing types per known schema."""
+    # Validate everything before writing anything: no partial saves.
+    updates: dict[str, object] = {}
     for key in ALLOWED_KEYS:
         if key not in form:
             continue
@@ -1542,23 +1597,15 @@ def _apply_settings_form(store: SettingsStore, form) -> None:
         if _is_secret_key(key) and not raw:
             continue
 
-        if key == "admin_numbers":
-            if raw:
-                numbers = [n.strip() for n in raw.split(",") if n.strip()]
-                store.set(key, numbers)
-            else:
-                store.set(key, [])
-            continue
-
-        if key in ("MASSIVE_PRO", "wsb_indexable"):
-            store.set(key, raw.lower() in ("1", "true", "yes", "on"))
+        if key == "wsb_indexable":
+            updates[key] = raw.lower() in ("1", "true", "yes", "on")
             continue
 
         if key in ("user_rate_limit", "max_message_length"):
             if not raw:
                 continue
             try:
-                store.set(key, int(raw))
+                updates[key] = int(raw)
             except ValueError:
                 raise ValueError(f"{key} must be an integer") from None
             continue
@@ -1567,7 +1614,10 @@ def _apply_settings_form(store: SettingsStore, form) -> None:
             _validate_outbound_base_url(key, raw)
 
         # Default: string
-        store.set(key, raw)
+        updates[key] = raw
+
+    for key, value in updates.items():
+        store.set(key, value)
 
 
 # ---------------------------------------------------------------------------
@@ -1601,13 +1651,14 @@ def _register_media_routes(
                     error = str(e)
 
         values = {k: settings_store.get(k, d) for k, d in MEDIA_DEFAULTS.items()}
-        keys_set = {p: bool(values[f"{p}_api_key"]) for p in ("radarr", "sonarr")}
-        values["radarr_api_key"] = values["sonarr_api_key"] = ""
+        keys_set = {p: bool(values[f"{p}_api_key"]) for p in ("radarr", "sonarr", "emby")}
+        values["radarr_api_key"] = values["sonarr_api_key"] = values["emby_api_key"] = ""
 
-        groups = [
-            c for c in _run_on_loop(loop, context_registry.list())
-            if c.kind == "group"
-        ]
+        contexts = _run_on_loop(loop, context_registry.list())
+        groups = [c for c in contexts if c.kind == "group"]
+        # The shared default rows stay out: ticking one would open the
+        # catalog to every DM nobody has set up.
+        chats = [c for c in contexts if c.kind in ("group", "dm")]
         labels = {c.key: c.label or c.key[:12] for c in groups}
 
         media = getattr(dispatcher, "media_requests", None)
@@ -1623,13 +1674,22 @@ def _register_media_routes(
                 found = f"{type(e).__name__}: {e}"
             if found is not None:
                 profiles[prefix] = found
+        emby_users = None
+        library = getattr(media, "library", None)
+        if library is not None:
+            try:
+                emby_users = _run_on_loop(loop, library.users(), timeout=8)
+            except Exception as e:
+                emby_users = f"{type(e).__name__}: {e}"
 
         now = time.time()
         pending = [
             {
                 "group": labels.get(p["group_id"], p["group_id"][:12]),
                 "titles": [
-                    it["title"] + (" ✓" if it.get("done") else "")
+                    it["title"]
+                    + (" (new copy)" if it.get("swap") else "")
+                    + (" ✓" if it.get("done") else "")
                     for it in p["items"]
                 ],
                 "requested": _ago(p.get("requested_at", now), now),
@@ -1645,6 +1705,8 @@ def _register_media_routes(
             values=values,
             keys_set=keys_set,
             groups=groups,
+            chats=chats,
+            emby_users=emby_users,
             profiles=profiles,
             pending=pending,
             now=now,
@@ -1658,6 +1720,10 @@ def _apply_media_form(store: SettingsStore, form) -> None:
     updates = {
         "media_requests_enabled": form.get("media_requests_enabled") == "on",
         "media_request_groups": form.getlist("media_request_groups"),
+        "media_versions_enabled": form.get("media_versions_enabled") == "on",
+        "media_version_any_quality": form.get("media_version_any_quality") == "on",
+        "media_search_contexts": form.getlist("media_search_contexts"),
+        "emby_user_id": (form.get("emby_user_id") or "").strip(),
     }
     try:
         updates["media_poll_minutes"] = max(1, int(form.get("media_poll_minutes") or 10))
@@ -1667,7 +1733,7 @@ def _apply_media_form(store: SettingsStore, form) -> None:
     if alert and not re.fullmatch(r"\+\d{8,15}", alert):
         raise ValueError("Outage alert number must look like +16785551234")
     updates["media_alert_recipient"] = alert
-    for prefix in ("radarr", "sonarr"):
+    for prefix in ("radarr", "sonarr", "emby"):
         url = (form.get(f"{prefix}_url") or "").strip()
         parsed = urlparse(url)
         if url and (parsed.scheme not in ("http", "https") or not parsed.hostname):
@@ -1676,6 +1742,8 @@ def _apply_media_form(store: SettingsStore, form) -> None:
         key = (form.get(f"{prefix}_api_key") or "").strip()
         if key:  # blank keeps the stored key
             updates[f"{prefix}_api_key"] = key
+        if prefix == "emby":
+            continue
         profile = (form.get(f"{prefix}_quality_profile_id") or "").strip()
         updates[f"{prefix}_quality_profile_id"] = int(profile) if profile.isdigit() else None
     for k, v in updates.items():
@@ -1764,6 +1832,9 @@ def _register_context_routes(
                     return redirect(url_for("admin.context_list"))
                 except ValueError as e:
                     error = str(e)
+                except sqlite3.IntegrityError:
+                    error = ("This chat already has a context (groups are added on their "
+                             "first message). Open it from the Contexts page to edit it.")
             values = _form_to_values(request.form)
 
         all_commands, all_servers = _available_commands_and_servers(dispatcher, mcp_registry, loop)
@@ -1867,7 +1938,7 @@ def _register_context_routes(
                 "exists": False, "size_bytes": 0, "line_count": 0, "backups": [],
             }
         global_history_turns = (
-            settings_store.get_int("llm_history_turns", 6, min_value=0)
+            settings_store.get_int("llm_history_turns", 12, min_value=0)
             if settings_store is not None else 6
         )
 
@@ -2775,7 +2846,7 @@ def _form_bot_prompts(form) -> dict[int, str]:
     return out
 
 
-_BOT_LLM_FIELDS = ("base_url", "model", "api_key", "extra_body")
+_CONTEXT_LLM_FIELDS = ("base_url", "model", "api_key", "extra_body")
 
 
 def _form_bot_llm_raw(form) -> dict[int, dict]:
@@ -2785,7 +2856,7 @@ def _form_bot_llm_raw(form) -> dict[int, dict]:
         if not name.startswith("bot_llm_"):
             continue
         bot, _, fld = name.removeprefix("bot_llm_").partition("_")
-        if fld not in _BOT_LLM_FIELDS:
+        if fld not in _CONTEXT_LLM_FIELDS:
             raise ValueError(f"bad field {name!r}")
         try:
             out.setdefault(int(bot), {})[fld] = value.strip()
@@ -3302,6 +3373,7 @@ def _register_live_routes(
     def live_stream():
         bus = get_bus()
         q = bus.subscribe()
+        sessions, sid = current_app.extensions["admin_sessions"], session.get("sid")
         # Build a synchronous label resolver that warms the registry once.
         def label(tail: str | None, _phone=None) -> str:
             if name_registry is None or not tail:
@@ -3315,7 +3387,7 @@ def _register_live_routes(
             # Initial comment forces some HTTP/SSE clients to flush headers.
             yield ": connected\n\n"
             try:
-                while True:
+                while sessions.is_active(sid):  # logging out ends the feed
                     try:
                         ev = q.get(timeout=15.0)
                     except Exception:

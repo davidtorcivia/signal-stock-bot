@@ -399,6 +399,39 @@ async def test_uuid_only_mention_resolves_to_named_bot_on_every_handler():
 
 
 @pytest.mark.asyncio
+async def test_uuid_only_quote_resolves_to_quoted_bot_on_every_handler():
+    """Replying to Artaud's message in a Sigil chat summons Artaud even when
+    Signal gives only the author's UUID."""
+    bots = _phoned_bots()
+    pool = _make_pool(bots)
+    _, sigil_h, artaud_h = _wire_dispatch_test(pool, bots)
+    sigil_h._bot_uuid = "uuid-sigil"
+    artaud_h._bot_uuid = "uuid-artaud"
+
+    msg = {"message": "explain yourself", "quote": {"authorUuid": "uuid-artaud"}}
+    for handler in (sigil_h, artaud_h):
+        bot, mentioned = await handler._resolve_addressed_bot(msg, "g1", _FakePolicy())
+        assert (mentioned, bot and bot.slug) == (True, "artaud")
+
+
+@pytest.mark.asyncio
+async def test_uuid_only_quote_names_the_bot_by_its_number():
+    """The prompt compares numbers to tell the bot that the quote is its own."""
+    pool = _make_pool(_phoned_bots())
+    dispatch_mock, _, artaud_h = _wire_dispatch_test(pool, _phoned_bots())
+    artaud_h._bot_uuid = "uuid-artaud"
+    await artaud_h.handle_webhook({"envelope": {
+        "source": "+15551112222", "timestamp": 1234567890,
+        "dataMessage": {
+            "message": "why?", "timestamp": 1234567890,
+            "quote": {"authorUuid": "uuid-artaud", "id": 1, "text": "sell"},
+        },
+    }})
+    kwargs = dispatch_mock.call_args.kwargs
+    assert kwargs["quote_author"] == kwargs["addressed_bot"].signal_phone
+
+
+@pytest.mark.asyncio
 async def test_resolve_addressed_bot_set_both_mentioned():
     bots = _phoned_bots()
     pool = _make_pool(bots)
@@ -534,6 +567,7 @@ async def test_answer_secondary_skips_user_turn_and_sends_from_own_phone():
     ask_obj.execute.assert_awaited_once()
     ctx = ask_obj.execute.call_args.args[0]
     assert ctx.persist_user_turn is False
+    assert ctx.routed_from_chat is True
     assert ctx.bot.slug == "artaud"
     assert ctx.command == "ask"
     # Sent from Artaud's own handler (its phone), not Sigil's.
@@ -575,3 +609,30 @@ def test_disabled_bot_on_a_shared_phone_does_not_silence_it():
     pool = _make_pool(bots)
     assert pool.default().served_bot_ids == {1}
     assert not pool.default()._all_served_disabled()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sighted, seen", [("artaud", 1), ("sigil", 1), (None, 0)])
+async def test_photo_reaches_a_group_pinned_to_a_non_default_bot(
+    monkeypatch, tmp_path, sighted, seen,
+):
+    """Sigil is the global default and the group is pinned to Artaud. An
+    unaddressed photo is read if Artaud, or any bot the reactor may pick
+    instead, can see."""
+    monkeypatch.setenv("SIGNAL_ATTACHMENTS_DIR", str(tmp_path))
+    (tmp_path / "img").write_bytes(b"\xff\xd8\xffphoto")
+    bots = _phoned_bots()
+    for b in bots:
+        b.vision_enabled = b.slug == sighted
+    pool = _make_pool(bots)
+    dispatch, _, artaud_h = _wire_dispatch_test(pool, bots)
+    artaud_h.dispatcher._resolve_bot = (
+        lambda group_id, policy=None, addressed_bot=None: addressed_bot or bots[1]
+    )
+    await artaud_h.handle_webhook({"envelope": {
+        "sourceUuid": "u", "timestamp": 1, "dataMessage": {
+            "message": "look at this", "timestamp": 1, "groupInfo": {"groupId": "g"},
+            "attachments": [{"id": "img", "contentType": "image/jpeg"}],
+        },
+    }})
+    assert len(dispatch.await_args.kwargs["inbound_images"]) == seen

@@ -50,6 +50,10 @@ class CommandContext:
     # the reactor's one-sentence justification so the writer model can decide
     # whether the inferred intent was actually right (and bail if not).
     implicit_reason: Optional[str] = None
+    # True when an ordinary message to the bot was turned into this !ask,
+    # rather than someone typing the command. Subcommand words then mean
+    # what they mean in conversation ("forget it").
+    routed_from_chat: bool = False
     # Set when this command was invoked by an automated worker rather than
     # a real user message — currently the trading cron uses "cron". The
     # portfolio tool handler reads this to tag trades with their actual
@@ -60,6 +64,9 @@ class CommandContext:
     # command. The trading cron reads this to suppress the chat post
     # when the writer chose to sit out — no moves means no message.
     portfolio_mutation_count: int = 0
+    # What the research or tool model changed for this command, reported if
+    # the writer that should have said so fails.
+    done_note: str = ""
     # Memory preamble built for this turn (see memory.build_preamble).
     # Set by ask_command so the deep_think tool dispatch can pass the
     # same memories to the deep model.
@@ -163,6 +170,10 @@ class BaseCommand(ABC):
     usage: str
     
     help_explanation: str = "No simplified explanation available."
+
+    # What the model is told this command does, when that has to differ from
+    # what !help tells people.
+    tool_description: str = ""
 
     @abstractmethod
     async def execute(self, ctx: CommandContext) -> CommandResult:

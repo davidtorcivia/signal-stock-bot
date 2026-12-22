@@ -23,7 +23,7 @@ class WatchCommand(BaseCommand):
 **Commands:**
 • !watch — View your watchlist with live prices
 • !watch add AAPL MSFT — Add symbols to your list
-• !watch remove TSLA — Remove a symbol
+• !watch remove TSLA — Remove symbols
 • !watch clear — Clear your entire watchlist
 • !watch sort [alpha|change] — Sort by name or % change
 • !watch export — Get list as CSV (sent as DM)
@@ -47,8 +47,10 @@ class WatchCommand(BaseCommand):
         
         if subcommand == "add":
             return await self._add_symbols(user_hash, ctx.args[1:])
-        elif subcommand == "remove" or subcommand == "rm":
-            return await self._remove_symbol(user_hash, ctx.args[1:])
+        elif subcommand in ("list", "show", "view"):
+            return await self._show_watchlist(user_hash)
+        elif subcommand in ("remove", "rm", "delete", "del"):
+            return await self._remove_symbols(user_hash, ctx.args[1:])
         elif subcommand == "clear":
             return await self._clear_watchlist(user_hash)
         elif subcommand == "sort":
@@ -137,13 +139,13 @@ class WatchCommand(BaseCommand):
             return CommandResult.error("Specify symbols to add: !watch add AAPL MSFT")
         
         # Validate and resolve symbols
-        from ..utils import resolve_symbol
+        from ..utils import join_names, resolve_symbol
         from .stock_commands import validate_symbol
         
         valid_symbols = []
         invalid = []
         
-        for s in symbols[:20]:  # Limit batch size
+        for s in join_names(symbols)[:20]:  # Limit batch size
             try:
                 resolved, _ = await resolve_symbol(s)
                 is_valid, result = validate_symbol(resolved)
@@ -171,18 +173,35 @@ class WatchCommand(BaseCommand):
         
         return CommandResult.ok("\n".join(lines))
     
-    async def _remove_symbol(self, user_hash: str, symbols: list[str]) -> CommandResult:
-        """Remove symbol from watchlist."""
+    async def _remove_symbols(self, user_hash: str, symbols: list[str]) -> CommandResult:
+        """Remove symbols from watchlist."""
         if not symbols:
             return CommandResult.error("Specify symbol to remove: !watch remove TSLA")
         
-        symbol = symbols[0].upper()
-        removed = await self.db.remove_symbol(user_hash, symbol)
+        from ..utils import join_names, resolve_symbol
         
+        removed = []
+        missing = []
+        for s in join_names(symbols):
+            symbol = s.upper()
+            found = await self.db.remove_symbol(user_hash, symbol)
+            if not found:
+                # Not there as typed: "bitcoin" was stored as BTC-USD
+                symbol, _ = await resolve_symbol(s)
+                found = await self.db.remove_symbol(user_hash, symbol)
+            if found:
+                removed.append(symbol)
+            else:
+                missing.append(s.upper())
+        
+        lines = []
         if removed:
-            return CommandResult.ok(f"Removed {symbol} from watchlist")
-        else:
-            return CommandResult.error(f"{symbol} not in your watchlist")
+            lines.append(f"Removed {', '.join(removed)} from watchlist")
+        if missing:
+            lines.append(f"{', '.join(missing)} not in your watchlist")
+        if not removed:
+            return CommandResult.error(lines[0])
+        return CommandResult.ok("\n".join(lines))
     
     async def _clear_watchlist(self, user_hash: str) -> CommandResult:
         """Clear entire watchlist."""
