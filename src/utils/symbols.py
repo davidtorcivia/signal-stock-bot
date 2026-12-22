@@ -7,10 +7,24 @@ Provides:
 """
 
 import logging
+import re
 from typing import Optional, Tuple
 import asyncio
 
+from ..cache import TTLCache
+
 logger = logging.getLogger(__name__)
+
+# Every lower-case ticker outside the alias table costs a search, and people
+# ask about the same few all day.
+_SEARCH_CACHE: TTLCache = TTLCache(ttl_seconds=86400, max_size=500, name="symbol_search")
+
+# Search results also hold options, currencies and Yahoo-only listings.
+_QUOTABLE = {"EQUITY", "ETF", "CRYPTOCURRENCY", "INDEX", "FUTURE", "MUTUALFUND"}
+
+# "^gspc", "gc=f", "brk.b", "btc-usd": already a symbol, so not worth a
+# search. "coca-cola" and "t-mobile" are names.
+_SYMBOL_SYNTAX = re.compile(r"[\^=]|[.\-][A-Za-z]{1,3}$")
 
 
 # Common name → symbol mappings (instant lookup)
@@ -37,16 +51,14 @@ SYMBOL_ALIASES = {
     "lyft": "LYFT",
     "airbnb": "ABNB",
     "spotify": "SPOT",
-    "twitter": "X",
     "snap": "SNAP",
     "snapchat": "SNAP",
     "pinterest": "PINS",
     "zoom": "ZM",
-    "slack": "WORK",
     "dropbox": "DBX",
     "paypal": "PYPL",
-    "square": "SQ",
-    "block": "SQ",
+    "square": "XYZ",
+    "block": "XYZ",
     "shopify": "SHOP",
     "coinbase": "COIN",
     "robinhood": "HOOD",
@@ -162,8 +174,8 @@ SYMBOL_ALIASES = {
     "tnotes": "^TNX",
     "t-notes": "^TNX",
     "treasury": "^TNX",
-    "2 year": "^IRX",
-    "2y": "^IRX",
+    "2 year": "2YY=F",
+    "2y": "2YY=F",
     "30 year": "^TYX",
     "30y": "^TYX",
     "tlt": "TLT",
@@ -255,23 +267,36 @@ async def search_yahoo(query: str) -> Optional[Tuple[str, str]]:
     Returns:
         (symbol, name) tuple if found, None otherwise
     """
+    key = query.strip().lower()
+    cached = _SEARCH_CACHE.get(key)
+    if cached:
+        return cached
+
     try:
         import yfinance as yf
         from ..executor import run_blocking
 
         def do_search():
             try:
-                results = yf.search(query)
-                if results and 'quotes' in results:
-                    quotes = results['quotes']
-                    if quotes:
-                        first = quotes[0]
-                        return (first.get('symbol'), first.get('shortname') or first.get('longname'))
+                quotes = yf.Search(query, max_results=5, news_count=0, timeout=8).quotes
             except Exception as e:
-                logger.debug(f"Yahoo search failed for '{query}': {e}")
-            return None
+                logger.warning(f"Yahoo search failed for '{query}': {e}")
+                return None
+            # A typed ticker beats a company whose name merely looks like it.
+            match = next(
+                (q for q in quotes if q.get("symbol") == query.upper()), None,
+            ) or next(
+                (q for q in quotes
+                 if q.get("symbol") and q.get("quoteType") in _QUOTABLE), None,
+            )
+            if match is None:
+                return None
+            return (match["symbol"], match.get("shortname") or match.get("longname"))
 
-        return await run_blocking(do_search, timeout=10.0)
+        found = await run_blocking(do_search, timeout=10.0)
+        if found:
+            _SEARCH_CACHE.set(key, found)
+        return found
 
     except ImportError:
         logger.warning("yfinance not installed, Yahoo search unavailable")
@@ -298,6 +323,9 @@ async def resolve_symbol(query: str) -> Tuple[str, Optional[str]]:
     if known:
         return known
 
+    if _SYMBOL_SYNTAX.search(query):
+        return (query.upper(), None)
+
     # Fallback to Yahoo search
     yahoo_result = await search_yahoo(query)
     if yahoo_result:
@@ -314,5 +342,4 @@ def is_valid_symbol_format(symbol: str) -> bool:
     if not symbol:
         return False
     # Allow 1-10 chars, letters, numbers, dash, dot (for BRK-B, BTC-USD)
-    import re
     return bool(re.match(r'^[A-Z0-9\-\.]{1,10}$', symbol.upper()))

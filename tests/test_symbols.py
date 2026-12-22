@@ -1,7 +1,9 @@
 """Turning what people type into the symbol that gets quoted."""
 
 import pytest
+import yfinance
 
+from src.commands.stock_commands import validate_symbol
 from src.utils import symbols
 from src.utils.symbols import resolve_symbol
 
@@ -34,3 +36,59 @@ async def test_coins_and_indexes_mean_the_same_in_either_case(typed, symbol, sea
 async def test_other_upper_case_input_stays_a_literal_ticker(ticker, searches):
     assert await resolve_symbol(ticker) == (ticker, None)
     assert searches == []
+
+
+@pytest.mark.asyncio
+async def test_company_names_are_looked_up_on_yahoo_once(monkeypatch, searches):
+    monkeypatch.undo()
+    monkeypatch.setattr(symbols, "_SEARCH_CACHE", symbols.TTLCache())
+    asked = []
+
+    class _Search:
+        def __init__(self, query, **kwargs):
+            asked.append(query)
+            self.quotes = {
+                "celsius": [
+                    {"symbol": "CELH260117C00030000", "quoteType": "OPTION"},
+                    {"symbol": "CELH", "quoteType": "EQUITY", "shortname": "Celsius Holdings"},
+                ],
+                "nvda": [
+                    {"symbol": "NVDL", "quoteType": "ETF", "shortname": "2x NVDA"},
+                    {"symbol": "NVDA", "quoteType": "EQUITY", "shortname": "NVIDIA"},
+                ],
+            }.get(query, [])
+
+    monkeypatch.setattr(yfinance, "Search", _Search)
+    assert await resolve_symbol("celsius") == ("CELH", "Celsius Holdings")
+    assert await resolve_symbol("nvda") == ("NVDA", "NVIDIA")
+    assert await resolve_symbol("qwertyu") == ("QWERTYU", None)
+    assert await resolve_symbol("Celsius") == ("CELH", "Celsius Holdings")
+    assert asked == ["celsius", "nvda", "qwertyu"]
+
+
+@pytest.mark.asyncio
+async def test_symbols_with_punctuation_are_not_searched(searches):
+    for typed in ("btc-usd", "brk.b", "^gspc", "gc=f"):
+        assert await resolve_symbol(typed) == (typed.upper(), None)
+    assert searches == []
+    await resolve_symbol("coca-cola")
+    assert searches == ["coca-cola"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("name", list(symbols.SYMBOL_ALIASES))
+async def test_every_known_name_gives_a_symbol_the_commands_accept(name):
+    symbol, _ = await resolve_symbol(name)
+    assert validate_symbol(symbol) == (True, symbol)
+
+
+def test_malformed_symbols_are_still_rejected():
+    for bad in ("A--B", "A.B.C.D", "-A", "A-"):
+        assert not validate_symbol(bad)[0]
+
+
+@pytest.mark.asyncio
+async def test_names_that_moved_ticker():
+    assert (await resolve_symbol("square"))[0] == "XYZ"
+    assert (await resolve_symbol("2y"))[0] != "^IRX"  # the 13-week bill
+    assert (await resolve_symbol("twitter"))[0] != "X"

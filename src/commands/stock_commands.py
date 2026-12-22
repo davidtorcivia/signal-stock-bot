@@ -82,8 +82,8 @@ def format_timestamp() -> str:
 
 
 # Valid symbol pattern: alphanumeric, dots, hyphens, carets (for indices), = (for futures/currencies)
-# Examples: AAPL, BRK.B, BTC-USD, ^GSPC, GC=F, EURUSD=X
-SYMBOL_PATTERN = re.compile(r'^[\^]?[A-Z0-9]{1,10}(?:[.\-=][A-Z0-9]{1,5})?$', re.IGNORECASE)
+# Examples: AAPL, BRK.B, BTC-USD, ^GSPC, GC=F, EURUSD=X, DX-Y.NYB
+SYMBOL_PATTERN = re.compile(r'^[\^]?[A-Z0-9]{1,10}(?:[.\-=][A-Z0-9]{1,5}){0,2}$', re.IGNORECASE)
 
 
 def validate_symbol(symbol: str) -> tuple[bool, str]:
