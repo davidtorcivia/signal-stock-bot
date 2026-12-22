@@ -81,3 +81,49 @@ async def test_chart_loads_earlier_bars_so_sma200_covers_the_whole_year(
     assert sma200.iloc[0] == pytest.approx(
         sum(b.close for b in longer[51:251]) / 200,
     )
+
+
+@pytest.mark.parametrize("tz", [NEW_YORK, dt.timezone.utc, None])
+def test_a_comparison_line_is_drawn_in_percent_whatever_its_timestamps(tz, drawn):
+    """Stocks are stamped midnight New York, coins midnight UTC, and some
+    providers send no timezone at all."""
+    ChartGenerator().generate(
+        "AAPL", _bars([200, 210, 220]),
+        options=ChartOptions(
+            comparison_symbol="BTC-USD", comparison_bars=_bars([1000, 1200, 900], tz=tz),
+        ),
+    )
+    frame, _ = drawn[-1]
+    assert list(frame["Close"]) == pytest.approx([0, 5, 10])
+    [line] = _overlays(drawn)
+    assert list(line) == pytest.approx([0, 20, -10])
+
+
+def test_a_coin_compared_with_a_stock_holds_fridays_close_over_the_weekend(drawn):
+    coin = _bars([100, 101, 102, 103], tz=dt.timezone.utc, last=dt.date(2026, 12, 21))
+    friday, monday = _bars([50, 0, 0, 60], last=dt.date(2026, 12, 21))[::3]
+    ChartGenerator().generate("BTC-USD", coin, options=ChartOptions(
+        comparison_symbol="AAPL", comparison_bars=[friday, monday],
+    ))
+    [line] = _overlays(drawn)
+    assert list(line) == pytest.approx([0, 0, 0, 20])
+
+
+def test_overlays_share_the_percent_axis_when_comparing(drawn):
+    ChartGenerator().generate("AAPL", _bars([110, 121]), options=ChartOptions(
+        chart_type="candle", sma_periods=[2], earlier_closes=[99.0],
+        comparison_symbol="MSFT", comparison_bars=_bars([400, 440]),
+    ))
+    sma, line = _overlays(drawn)
+    assert list(sma) == pytest.approx([-5, 5])
+    assert list(line) == pytest.approx([0, 10])
+
+
+def test_overlays_use_the_price_axis_and_fit_on_it(drawn):
+    ChartGenerator().generate("NVDA", _bars([200, 210]), options=ChartOptions(
+        sma_periods=[2], earlier_closes=[20.0], bollinger=True,
+    ))
+    _, kwargs = drawn[-1]
+    assert all(plot["secondary_y"] is False for plot in kwargs["addplot"])
+    low, high = kwargs["ylim"]
+    assert low < 110 and high > 211  # the average starts at 110
