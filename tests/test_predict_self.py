@@ -17,6 +17,7 @@ from src.commands.predict_command import (
     PREDICT_SELF_TOOL,
     PREDICT_UPDATE_TOOL,
     _deadline_is_future_day,
+    _format_deadline,
     _has_explicit_future_year,
     _parse_deadline,
     extract_prediction,
@@ -437,6 +438,48 @@ def test_parse_deadline_does_not_jump_to_next_year_for_today():
         f"deadline parsed as {parsed} ({delta.days} days out) — "
         f"year-bump bug hasn't been corrected"
     )
+
+
+@pytest.mark.parametrize("said_at, text, due", [
+    # Evenings in ET are already the next day in UTC.
+    ("2026-12-17 20:30", "Friday", "2026-12-18 16:15"),
+    ("2026-12-17 20:30", "EOW", "2026-12-18 16:15"),
+    ("2026-12-17 20:30", "tomorrow", "2026-12-18 16:15"),
+    ("2026-12-31 08:00", "EOM", "2026-12-31 16:15"),
+    ("2026-12-30 20:00", "EOY", "2026-12-31 16:15"),
+    ("2026-07-02 21:00", "Friday", "2026-07-03 16:15"),
+    # No time given: the close, not the time of day it was said.
+    ("2026-12-14 10:00", "tomorrow", "2026-12-15 16:15"),
+    ("2026-12-14 10:00", "in 2 days", "2026-12-16 16:15"),
+    ("2026-12-14 10:00", "December 31", "2026-12-31 16:15"),
+    ("2026-12-14 10:00", "June 1", "2027-06-01 16:15"),
+    ("2026-12-14 10:00", "December 14", "2026-12-14 16:15"),
+    # A stated time is kept, and is ET unless it says otherwise.
+    ("2026-12-14 10:00", "tomorrow at 3pm", "2026-12-15 15:00"),
+    ("2026-12-14 10:00", "noon tomorrow", "2026-12-15 12:00"),
+    ("2026-12-14 10:00", "in 36 hours", "2026-12-15 22:00"),
+    ("2026-12-14 10:00", "in 90 minutes", "2026-12-14 11:30"),
+    ("2026-12-14 10:00", "2026-12-30T21:00:00Z", "2026-12-30 16:00"),
+    ("2026-12-14 10:00", "2026-12-25 15:00 UTC", "2026-12-25 10:00"),
+    # Midnight UTC is how a model writes a bare date.
+    ("2026-12-14 10:00", "2026-12-25T00:00:00Z", "2026-12-25 16:15"),
+    ("2026-12-14 10:00", "2026-12-25T00:00:00+00:00", "2026-12-25 16:15"),
+])
+def test_parse_deadline_uses_the_eastern_calendar(monkeypatch, said_at, text, due):
+    from zoneinfo import ZoneInfo
+    et = ZoneInfo("America/New_York")
+    now = dt.datetime.fromisoformat(said_at).replace(tzinfo=et)
+    monkeypatch.setattr(
+        "src.commands.predict_command._utc_now", lambda: now.astimezone(dt.timezone.utc),
+    )
+    got = dt.datetime.fromtimestamp(_parse_deadline(text), tz=et)
+    assert got.strftime("%Y-%m-%d %H:%M") == due
+
+
+def test_a_deadline_late_in_the_evening_shows_its_own_date():
+    from zoneinfo import ZoneInfo
+    nine_pm = dt.datetime(2026, 12, 18, 21, tzinfo=ZoneInfo("America/New_York"))
+    assert _format_deadline(nine_pm.timestamp()) == "2026-12-18"
 
 
 def test_parse_deadline_keeps_explicit_year():

@@ -600,7 +600,7 @@ A polymarket-style on-chat prediction registry: anyone can log a dated claim, th
 
 ### Deadline parsing
 
-`<claim> by <date>`. Stock-shape claims (`TICKER above|below $price by date`) get a deterministic regex extraction; freeform claims fall through to an LLM extractor. Bare dates default to **21:00 UTC** (≈ post-NY-close). `EOD` / `EOM` / `EOW` and weekday names (`by Friday`) are handled explicitly. The parser also corrects `dateparser`'s "PREFER_DATES_FROM=future" year-bump bug: `April 29` said early on April 29 in UTC stays in this year rather than jumping to next April 29.
+`<claim> by <date>`. Stock-shape claims (`TICKER above|below $price by date`) get a deterministic regex extraction; freeform claims fall through to an LLM extractor. Dates and times are read in ET; bare dates default to **16:15 ET** (just after the NY close). `EOD` / `EOM` / `EOW` and weekday names (`by Friday`) are handled explicitly. The parser also corrects `dateparser`'s "PREFER_DATES_FROM=future" year-bump bug: `April 29` said early on April 29 stays in this year rather than jumping to next April 29.
 
 ### Resolution paths (consensus, not free-for-all)
 

@@ -29,9 +29,9 @@ from zoneinfo import ZoneInfo
 
 import dateparser
 
-# Day-boundary timezone for the "no same-day predictions" rule. We anchor
-# to ET because the bot's home TZ is ET (see llm/client.py) and most users
-# are US-based; there's no per-user TZ stored to do anything finer.
+# Timezone for reading deadlines and for the "no same-day predictions" rule.
+# We anchor to ET because the bot's home TZ is ET (see llm/client.py) and
+# most users are US-based; there's no per-user TZ stored to do anything finer.
 _PREDICTION_DAY_TZ = ZoneInfo("America/New_York")
 
 from ..database import hash_phone
@@ -76,9 +76,27 @@ def _utc_now() -> dt.datetime:
 _DATEPARSER_SETTINGS = {
     "PREFER_DATES_FROM": "future",   # "by June 1" in May → this June; in July → next June
     "RETURN_AS_TIMEZONE_AWARE": True,
-    "TIMEZONE": "UTC",
-    "TO_TIMEZONE": "UTC",
+    "TIMEZONE": "America/New_York",
+    "TO_TIMEZONE": "America/New_York",
 }
+
+# The deadline names a time of day, so it isn't moved to the close.
+_HAS_CLOCK_TIME = re.compile(
+    r"\d:\d\d|\d\s*[ap]\.?m\b|\d\s*(?:h|hrs?|mins?)\b|\bhours?\b|\bminutes?\b"
+    r"|\bnoon\b|\b(?:morning|afternoon|evening|night)\b",
+    re.IGNORECASE,
+)
+
+# How a model writes "that day" when asked for a UTC timestamp. Read as an
+# instant it would be the evening before in ET.
+_MIDNIGHT_UTC_DATE = re.compile(
+    r"(\d{4}-\d{2}-\d{2})[T ]00:00(?::00(?:\.0+)?)?\s*(?:Z|UTC|\+00:00)", re.IGNORECASE,
+)
+
+
+def _at_close(day: dt.datetime) -> dt.datetime:
+    """16:15 ET that day: the close, plus time for the price to settle."""
+    return day.replace(hour=16, minute=15, second=0, microsecond=0)
 
 
 # Patterns that signal the user explicitly meant a future year, so the
@@ -120,7 +138,7 @@ def _resolve_weekday(text: str) -> Optional[dt.datetime]:
     if not m:
         return None
     target_dow = _WEEKDAYS[m.group("day").lower()]
-    now = _utc_now()
+    now = _utc_now().astimezone(_PREDICTION_DAY_TZ)
     days_ahead = (target_dow - now.weekday()) % 7
     if days_ahead == 0:
         days_ahead = 7  # "Friday" said on Friday means next Friday
@@ -128,8 +146,7 @@ def _resolve_weekday(text: str) -> Optional[dt.datetime]:
         # "next Friday" said on Sunday traditionally means the Friday of
         # the *following* week — bump if we'd otherwise resolve to this week.
         days_ahead += 7
-    target = now + dt.timedelta(days=days_ahead)
-    return target.replace(hour=21, minute=0, second=0, microsecond=0)
+    return _at_close(now + dt.timedelta(days=days_ahead))
 
 
 def _parse_deadline(text: str) -> Optional[float]:
@@ -138,51 +155,60 @@ def _parse_deadline(text: str) -> Optional[float]:
     Uses `dateparser` which natively handles relative phrases ("tomorrow",
     "in 2 weeks", "next Friday") as well as ISO/named dates. EOY/EOM/EOW
     are handled explicitly because dateparser doesn't recognize them.
-    Defaults missing time-of-day to 21:00 UTC ≈ post-NY-market-close so
-    same-day "by today" checks fire after the close.
+    Everything is read in ET, and a missing time of day means just after
+    the NY market close.
     """
     text = text.strip()
     if not text:
         return None
 
-    now = _utc_now()
+    now = _utc_now().astimezone(_PREDICTION_DAY_TZ)
     upper = text.upper().replace(" ", "")
     if upper in ("EOY", "ENDOFYEAR", "ENDOFTHEYEAR"):
-        return dt.datetime(now.year, 12, 31, 21, 0, tzinfo=dt.timezone.utc).timestamp()
+        return _at_close(now.replace(month=12, day=31)).timestamp()
     if upper in ("EOM", "ENDOFMONTH"):
         next_month = now.replace(day=28) + dt.timedelta(days=4)
         last = next_month - dt.timedelta(days=next_month.day)
-        return last.replace(hour=21, minute=0, second=0, microsecond=0).timestamp()
+        return _at_close(last).timestamp()
     if upper in ("EOW", "ENDOFWEEK"):
         days_to_friday = (4 - now.weekday()) % 7 or 7
-        target = now + dt.timedelta(days=days_to_friday)
-        return target.replace(hour=21, minute=0, second=0, microsecond=0).timestamp()
+        return _at_close(now + dt.timedelta(days=days_to_friday)).timestamp()
 
     # Weekday phrases — dateparser is unreliable on these
     weekday_match = _resolve_weekday(text)
     if weekday_match is not None:
         return weekday_match.timestamp()
 
+    date_only = _MIDNIGHT_UTC_DATE.fullmatch(text)
+    if date_only:
+        text = date_only.group(1)
+
     try:
-        parsed = dateparser.parse(text, settings=_DATEPARSER_SETTINGS)
+        parsed = dateparser.parse(text, settings={
+            **_DATEPARSER_SETTINGS, "RELATIVE_BASE": now.replace(tzinfo=None),
+        })
     except Exception:
         return None
     if parsed is None:
         return None
-    # Ensure UTC even if dateparser elided tzinfo somehow
+    # Ensure a timezone even if dateparser elided it somehow. dateparser's own
+    # tzinfo has a fixed offset, so go through ET proper either way.
     if parsed.tzinfo is None:
-        parsed = parsed.replace(tzinfo=dt.timezone.utc)
-    # If user gave a date with no explicit time, default to 21:00 UTC
-    if parsed.hour == 0 and parsed.minute == 0 and parsed.second == 0:
-        parsed = parsed.replace(hour=21)
+        parsed = parsed.replace(tzinfo=_PREDICTION_DAY_TZ)
+    parsed = parsed.astimezone(_PREDICTION_DAY_TZ)
+    # Without a stated time dateparser gives midnight for a date, and the
+    # current time of day for "tomorrow" or "in 2 days".
+    midnight = parsed.hour == 0 and parsed.minute == 0 and parsed.second == 0
+    if midnight or not _HAS_CLOCK_TIME.search(text):
+        parsed = _at_close(parsed)
 
     # Year-bump correction: dateparser's `PREFER_DATES_FROM: future`
-    # mis-handles "Month Day" said on or after that day in UTC — it
-    # bumps to NEXT year (e.g. "April 29" said at 02:00 UTC on
+    # mis-handles "Month Day" said on that day — it
+    # bumps to NEXT year (e.g. "April 29" said at 02:00 on
     # April 29 → April 29, 2027 instead of 2026). When the parsed
     # date is more than 6 months out AND the user didn't explicitly
     # mention a future year, prefer the same-year interpretation if
-    # it's still in the future after applying the 21:00 UTC default.
+    # it's still in the future after applying the close default.
     if (parsed - now).days > 180 and not _has_explicit_future_year(text):
         candidate = parsed.replace(year=parsed.year - 1)
         if candidate > now:
@@ -351,7 +377,7 @@ def _format_remaining(deadline_utc: float) -> str:
 
 
 def _format_deadline(deadline_utc: float) -> str:
-    return dt.datetime.fromtimestamp(deadline_utc, tz=dt.timezone.utc).strftime("%Y-%m-%d")
+    return dt.datetime.fromtimestamp(deadline_utc, tz=_PREDICTION_DAY_TZ).strftime("%Y-%m-%d")
 
 
 def _deadline_is_future_day(deadline_utc: float) -> bool:
