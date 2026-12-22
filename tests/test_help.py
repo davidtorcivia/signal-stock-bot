@@ -71,8 +71,20 @@ async def test_help_topic_lists_its_commands_one_line_each(help_cmd):
 async def test_help_for_a_command_or_alias_still_explains_it(help_cmd):
     for typed in ("economy", "!economy", "eco"):
         assert "⌘ !economy" in (await _help(help_cmd, typed)).text
-    # !tip used to claim this alias of !info
-    assert "⌘ !info" in (await _help(help_cmd, "fund")).text
+
+
+async def test_help_with_the_commands_bang_explains_it_too(dispatcher):
+    """"!help !market" used to print the overview, then run !market"""
+    result = await dispatcher.dispatch(sender="u", message="!help !market")
+    assert result.text.startswith("⌘ !market") and "Usage:" in result.text
+
+
+async def test_no_command_takes_anothers_alias(help_cmd):
+    """!tip took !fund from !info"""
+    owners = {}
+    for cmd in help_cmd._commands.values():
+        for word in (cmd.name, *cmd.aliases):
+            assert owners.setdefault(word.lower(), cmd.name) == cmd.name
 
 
 async def test_help_only_offers_what_the_chat_allows(help_cmd):

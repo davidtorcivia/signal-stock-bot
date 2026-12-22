@@ -922,8 +922,8 @@ async def _predict(store, who, claim="x", *, days=5, verdict=None, group="g1"):
     return pred_id
 
 
-async def _run(cls, store, text="", *, sender="Tay", command=None):
-    return (await cls(store).execute(CommandContext(
+async def _run(cls, store, text="", *, sender="Tay", command=None, names=None):
+    return (await cls(store, name_registry=names).execute(CommandContext(
         sender=sender, group_id="g1", raw_message="", args=text.split(),
         command=command or cls.name,
     ))).text
@@ -979,3 +979,49 @@ async def test_one_lucky_guess_does_not_top_the_leaderboard(store):
     assert "1/1 (100%)" in text  # the real percentage
     assert "Longer records count for more" in text
     assert "20 still pending" in text
+
+
+# ---------- one person, several accounts; one name, several people -----------
+
+async def test_linked_accounts_share_one_record(tmp_path):
+    """Predictions made before Signal switched us to UUIDs sit on an old hash"""
+    from src.users import NameRegistry
+    names = NameRegistry(str(tmp_path / "names.db"))
+    store = PredictionStore(str(tmp_path / "p.db"), name_registry=names)
+    old, new = "+15550001111", "0b6cf2f2-uuid"
+    await _predict(store, old, verdict="right")
+    await _predict(store, old, "old call")
+    await _predict(store, new, verdict="wrong")
+    await _predict(store, new, "new call")
+    await _predict(store, "Dave", verdict="right")
+    for account in (old, new):
+        await names.set_name("Tay", phone=account)
+
+    [_, tay] = await store.leaderboard("group:g1")
+    assert (tay["right"], tay["wrong"], tay["pending"]) == (1, 1, 2)
+    for account in (old, new):
+        record = await store.user_record(hash_phone(account), "group:g1")
+        assert (record["right"], record["wrong"]) == (1, 1)
+        for text in ("me", "Tay"):
+            shown = await _run(PredictionsCommand, store, text, sender=account, names=names)
+            assert "Your open predictions (1/2 right so far)" in shown
+            assert "old call" in shown and "new call" in shown
+
+
+async def test_a_reused_name_shows_only_the_person_who_has_it_now(store, tmp_path):
+    from src.users import NameRegistry
+    names = NameRegistry(str(tmp_path / "names.db"))
+    first, second = "+15550001111", "+15550002222"
+    await store.create(
+        user_hash=hash_phone(first), user_label="Dave", group_id="g1",
+        context_key="group:g1", claim="made as Dave", deadline_utc=time.time() + 86400 * 5,
+    )
+    await names.set_name("David", phone=first)
+    # The old name works until someone else takes it
+    shown = await _run(PredictionsCommand, store, "Dave", names=names)
+    assert "David's open predictions" in shown and "made as Dave" in shown
+
+    await names.set_name("Dave", phone=second)
+    await _predict(store, second, "by the new Dave")
+    shown = await _run(PredictionsCommand, store, "Dave", sender=second, names=names)
+    assert "by the new Dave" in shown and "made as Dave" not in shown

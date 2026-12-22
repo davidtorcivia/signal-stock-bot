@@ -62,19 +62,20 @@ class NameCommand(BaseCommand):
                 f"You're {current}. Change it with `!name <new name>`."
             )
 
-        # Names go into prompts as "[Dave, 5m ago] ..." and into lists beside
-        # "...4137", so they can't look like either.
+        # Names go into prompts as "[turn g1; Dave, 5m ago] ...", where another
+        # bot is "Bot: Artaud", and into lists beside "...4137", so they can't
+        # look like any of those.
         if (
             not name
             or name.startswith(".")
             or len(name) > MAX_NAME_CHARS
             or not name.isprintable()
-            or re.search(r"[\[\]<>`*_~|]", name)
+            or re.search(r"[\[\]<>`*_~|:;]", name)
             or not re.search(r"[^\W\d]|[^\x00-\x7f]", name)
         ):
             return CommandResult.error(
                 f"That won't work as a name. Use up to {MAX_NAME_CHARS} "
-                f"characters, with some letters and no brackets or formatting."
+                f"characters, with some letters and no brackets, colons or formatting."
             )
 
         # Everyone sharing a name is one person to the bot, memories and all,
@@ -87,8 +88,8 @@ class NameCommand(BaseCommand):
         if key == reserved or not (unclaimed or key in mine):
             return CommandResult.error(
                 f"{name} is already taken. Try something a little different. "
-                f"(If that's you on another account, an admin can link the two "
-                f"on the Users page.)"
+                f"(If that's you on another account, pick any other name for "
+                f"now, and an admin can give both the same one on the Users page.)"
             )
 
         try:

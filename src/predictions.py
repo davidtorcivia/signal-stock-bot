@@ -83,9 +83,17 @@ class Prediction:
 
 
 class PredictionStore:
-    def __init__(self, db_path: str):
+    def __init__(self, db_path: str, name_registry=None):
         self.db_path = Path(db_path)
+        self.name_registry = name_registry
         self._initialized = False
+
+    def person(self, user_hash: str) -> str:
+        """One hash for everything someone predicted, whichever account it
+        came from (accounts sharing a name are one person)."""
+        if self.name_registry is None:
+            return user_hash
+        return self.name_registry.canonical_hash(user_hash)
 
     async def _ensure_initialized(self) -> None:
         if self._initialized:
@@ -570,7 +578,8 @@ class PredictionStore:
     async def leaderboard(
         self, context_key: str, *, limit: int = 20
     ) -> list[dict]:
-        """Per-user accuracy in this chat. Excludes 'unclear' and 'expired'.
+        """Each person's accuracy in this chat, with `hashes` listing the
+        accounts they predicted from. Excludes 'unclear' and 'expired'.
 
         Ranked as if everyone had two more wrong, so one lucky guess (1/1)
         lands below 5/10 but above anyone who has never been right. People
@@ -592,25 +601,31 @@ class PredictionStore:
                    FROM predictions p
                    WHERE context_key = ?
                    GROUP BY user_hash
-                   ORDER BY rights + wrongs = 0,
-                            rights * 1.0 / (rights + wrongs + 2) DESC,
-                            rights DESC, wrongs""",
+                   ORDER BY MAX(created_at)""",
                 (context_key,),
             ) as cur:
                 rows = await cur.fetchall()
-        out = []
-        for r in rows:
-            user_hash, label, rights, wrongs, pending = r
-            judged = (rights or 0) + (wrongs or 0)
-            out.append({
-                "user_hash": user_hash,
-                "label": label,
-                "right": rights or 0,
-                "wrong": wrongs or 0,
-                "pending": pending or 0,
-                "accuracy": (rights / judged) if judged else None,
+        people: dict[str, dict] = {}
+        for user_hash, label, rights, wrongs, pending in rows:
+            person = self.person(user_hash)
+            row = people.setdefault(person, {
+                "user_hash": person, "hashes": [],
+                "right": 0, "wrong": 0, "pending": 0,
             })
-        return out[:limit]
+            row["hashes"].append(user_hash)
+            row["label"] = label
+            row["right"] += rights
+            row["wrong"] += wrongs
+            row["pending"] += pending
+        for row in people.values():
+            judged = row["right"] + row["wrong"]
+            row["accuracy"] = row["right"] / judged if judged else None
+        return sorted(people.values(), key=lambda r: (
+            r["accuracy"] is None,
+            -r["right"] / (r["right"] + r["wrong"] + 2),
+            -r["right"],
+            r["wrong"],
+        ))[:limit]
 
     async def total_counts(self) -> dict:
         """Aggregate counts across every context — for the admin dashboard.
@@ -695,15 +710,20 @@ class PredictionStore:
         ]
 
     async def user_record(self, user_hash: str, context_key: str) -> dict:
-        """Single-user record for inline display ("David's record: 7/12, 58%")."""
+        """One person's record for inline display ("David's record: 7/12, 58%")."""
+        accounts = (
+            self.name_registry.same_person(user_hash)
+            if self.name_registry is not None else [user_hash]
+        )
         async with db_session(self) as db:
             async with db.execute(
-                """SELECT
+                f"""SELECT
                        SUM(CASE WHEN verdict='right' THEN 1 ELSE 0 END) AS rights,
                        SUM(CASE WHEN verdict='wrong' THEN 1 ELSE 0 END) AS wrongs
                    FROM predictions
-                   WHERE user_hash = ? AND context_key = ?""",
-                (user_hash, context_key),
+                   WHERE user_hash IN ({",".join("?" * len(accounts))})
+                     AND context_key = ?""",
+                (*accounts, context_key),
             ) as cur:
                 row = await cur.fetchone()
         rights = (row[0] if row else 0) or 0

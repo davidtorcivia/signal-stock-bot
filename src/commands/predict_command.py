@@ -693,21 +693,22 @@ class PredictionsCommand(BaseCommand):
 
         # Look among the people with predictions here, which also covers
         # the bots and anyone without a registered name ("...4137").
-        # One person can be several rows: they have a hash per account.
         people = [
             (live_label(self.name_registry, r["user_hash"], r["label"]), r)
             for r in await self.store.leaderboard(ctx.context_key(), limit=1000)
         ]
-        me = hash_phone(ctx.sender)
+        me = self.store.person(hash_phone(ctx.sender))
         if name.lower() in ("me", "mine"):
             matches = [(label, r) for label, r in people if r["user_hash"] == me]
         else:
             wanted = name.strip(".").lower()
+            # An old name still finds someone, unless another person has it now.
             matches = [
                 (label, r) for label, r in people
-                if wanted in (
-                    label.strip(".").lower(), (r["label"] or "").strip(".").lower(),
-                )
+                if label.strip(".").lower() == wanted
+            ] or [
+                (label, r) for label, r in people
+                if (r["label"] or "").strip(".").lower() == wanted
             ]
             if not matches:
                 known = ", ".join(sorted({label for label, _ in people}))
@@ -716,8 +717,8 @@ class PredictionsCommand(BaseCommand):
                     + (f" There are some from: {known}." if known else "")
                 )
 
-        theirs = {r["user_hash"] for _, r in matches}
-        mine = not matches or me in theirs
+        theirs = {h for _, r in matches for h in r["hashes"]}
+        mine = not matches or me in {r["user_hash"] for _, r in matches}
         title = ("Your" if mine else f"{matches[0][0]}'s") + " open predictions"
         right = sum(r["right"] for _, r in matches)
         judged = right + sum(r["wrong"] for _, r in matches)

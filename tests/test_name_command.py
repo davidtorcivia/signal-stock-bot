@@ -66,7 +66,7 @@ async def test_a_name_that_already_means_someone_is_refused(cmd, names, taken):
 
 @pytest.mark.parametrize("bad", [
     "x" * 25, "[Dave", "[@mention: Dave]", "...a3f9", "4137", "Da\u200bve",
-    "Da\u202eve", "*Dave*", "@",
+    "Da\u202eve", "*Dave*", "@", "Bot: Artaud", "Bot： Artaud",
 ])
 async def test_names_that_would_confuse_a_list_or_a_prompt_are_refused(cmd, names, bad):
     result = await cmd.execute(_ctx(TAY, bad))
@@ -102,11 +102,15 @@ async def test_call_me_dave_reaches_the_command_as_a_tool(cmd, names):
     assert names.label_for(DAVE) == "Dave"
 
 
-async def test_a_name_is_not_the_next_it(cmd):
-    """"!name Dave" then "!price it" looked up the ticker DAVE"""
+async def test_names_and_tickers_stay_apart(cmd, names):
+    """"!name Dave" then "!price it" looked up the ticker DAVE, and "!name That
+    Guy" after "!price AAPL" saved AAPL Guy"""
     seen = []
 
     class Remembered:
+        async def get_context(self, user_hash):
+            return SimpleNamespace(last_symbol="AAPL")
+
         async def update_context(self, user_hash, symbol=None, intent=None):
             seen.append(symbol)
 
@@ -114,6 +118,8 @@ async def test_a_name_is_not_the_next_it(cmd):
     dispatcher.register(cmd)
     await dispatcher.dispatch(sender=DAVE, message="!callme Dave", group_id="g1")
     assert seen == []
+    await dispatcher.dispatch(sender=DAVE, message="!callme That Guy", group_id="g1")
+    assert names.label_for(DAVE) == "That Guy"
 
 
 async def test_only_the_unnamed_are_told_how_to_set_a_name(cmd, names, tmp_path):

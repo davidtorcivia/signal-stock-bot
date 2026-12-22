@@ -115,9 +115,9 @@ SYMBOL_MENTION_PATTERN = re.compile(
 # Pattern for "corn" easter egg (Bitcoin insider joke) - whole word only
 CORN_PATTERN = re.compile(r'\bcorn\b', re.IGNORECASE)
 
-# Commands whose argument is prose: everything after them is theirs, even a
-# "!word" that would otherwise start the next command in a chain.
-FREE_TEXT_COMMANDS = frozenset({"ask", "predict"})
+# Commands that take everything after them, even a "!word" that would otherwise
+# start the next command in a chain ("!help !chart").
+FREE_TEXT_COMMANDS = frozenset({"ask", "help", "predict"})
 
 # Commands whose first word is never a ticker, however much it looks like one.
 _NOT_ABOUT_A_SYMBOL = frozenset({
@@ -892,9 +892,6 @@ class CommandDispatcher:
         inbound_audio: Optional[list[dict]] = None,
     ) -> CommandResult:
         """Execute a command with the given arguments."""
-        # Resolve context (pronouns)
-        args = await self._resolve_context(sender, args)
-
         handler = self.commands.get(command)
         if not handler:
             suggestion = self._find_closest_command(command)
@@ -903,6 +900,10 @@ class CommandDispatcher:
                 msg += f"\n  Did you mean: {self.prefix}{suggestion}"
             msg += f"\nType {self.prefix}help for commands"
             return CommandResult.error(msg)
+
+        # "!chart it" means the last ticker; "!name That Guy" doesn't.
+        if handler.name not in _NOT_ABOUT_A_SYMBOL:
+            args = await self._resolve_context(sender, args)
 
         # Gate on context policy (gate by canonical handler.name so aliases
         # follow their parent command's rule).

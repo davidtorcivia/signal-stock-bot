@@ -339,7 +339,9 @@ def create_dispatcher(
     # The store is also exposed on the dispatcher so the background
     # resolver worker (scheduled in build_app) can reuse the same instance.
     from .predictions import PredictionStore
-    prediction_store = PredictionStore(config.watchlist_db_path)
+    prediction_store = PredictionStore(
+        config.watchlist_db_path, name_registry=name_registry,
+    )
     dispatcher.prediction_store = prediction_store
     predict_cmd = PredictCommand(
         prediction_store, llm_client=llm_client, name_registry=name_registry,
