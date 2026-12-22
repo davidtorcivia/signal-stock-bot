@@ -1436,7 +1436,7 @@ Each bar shows:
             return CommandResult.error(result)
         
         # Map period to provider parameters
-        from ..charts.generator import get_period_params
+        from ..charts.generator import EARLIER_BARS_PERIOD, get_period_params
         from ..charts import ChartOptions
         provider_period, interval = get_period_params(period)
         
@@ -1460,6 +1460,23 @@ Each bar shows:
             
             if not bars:
                 return CommandResult.error(f"No chart data available for {symbol}")
+            
+            if opts["sma_periods"] and provider_period in EARLIER_BARS_PERIOD:
+                try:
+                    longer = await self.providers.get_historical(
+                        symbol=symbol,
+                        period=EARLIER_BARS_PERIOD[provider_period],
+                        interval=interval
+                    )
+                    chart_options.earlier_closes = [
+                        b.close for b in longer if b.timestamp < bars[0].timestamp
+                    ]
+                except Exception as e:
+                    logger.warning(f"No earlier bars for {symbol} averages: {e}")
+            available = len(chart_options.earlier_closes) + len(bars)
+            chart_options.sma_periods = [
+                p for p in chart_options.sma_periods if p <= available
+            ]
             
             # Fetch comparison data if requested
             if opts["compare"]:

@@ -39,12 +39,26 @@ PERIOD_MAPPINGS = {
     "max": ("max", "1mo"),   # All time, monthly
 }
 
+# What to fetch, at the same interval, for a 200-bar average to exist at the
+# left edge of each chart. "max" has nothing earlier.
+EARLIER_BARS_PERIOD = {
+    "1d": "5d",
+    "5d": "1mo",
+    "1mo": "3mo",
+    "3mo": "2y",
+    "6mo": "2y",
+    "1y": "2y",
+    "ytd": "2y",
+    "5y": "10y",
+}
+
 
 @dataclass
 class ChartOptions:
     """Options for chart generation."""
     chart_type: str = "line"  # "line" or "candle"
     sma_periods: list[int] = field(default_factory=list)  # e.g., [20, 50, 200]
+    earlier_closes: list[float] = field(default_factory=list)  # Before the first bar, for the SMAs
     bollinger: bool = False   # Add Bollinger Bands
     rsi: bool = False         # Add RSI panel
     show_volume: bool = True
@@ -100,8 +114,8 @@ def create_dark_style():
 
 
 def calculate_sma(closes: pd.Series, period: int) -> pd.Series:
-    """Calculate Simple Moving Average."""
-    return closes.rolling(window=period, min_periods=1).mean()
+    """Calculate Simple Moving Average; empty until there are `period` closes."""
+    return closes.rolling(window=period).mean()
 
 
 def calculate_bollinger_bands(closes: pd.Series, period: int = 20, std_dev: float = 2.0):
@@ -206,8 +220,11 @@ class ChartGenerator:
         addplots = []
         
         # SMA overlays
+        closes = pd.Series([*options.earlier_closes, *df['Close']])
         for sma_period in options.sma_periods:
-            sma = calculate_sma(df['Close'], sma_period)
+            sma = calculate_sma(closes, sma_period).iloc[-len(df):].set_axis(df.index)
+            if sma.isna().all():  # mplfinance refuses an empty line
+                continue
             color = SMA_COLORS.get(sma_period, '#AAAAAA')
             addplots.append(mpf.make_addplot(
                 sma,
