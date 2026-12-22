@@ -35,3 +35,30 @@ async def test_an_outage_does_not_stop_an_alert_being_set(mock_provider_manager,
     result, saved = await _alert(mock_provider_manager, tmp_path, "AAPL above 200")
     assert result.success
     assert [a["symbol"] for a in saved] == ["AAPL"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("typed, condition, target", [
+    ("AAPL above 200", "above", 200),
+    ("AAPL > 200", "above", 200),
+    ("AAPL >200", "above", 200),
+    ("AAPL>=$200", "above", 200),
+    ("AAPL over $1,250.50", "above", 1250.5),
+    ("AAPL < 200", "below", 200),
+    ("AAPL Under 200", "below", 200),
+    ("AAPL change 5%", "change_pct", 5),
+])
+async def test_the_usual_ways_to_type_a_condition(
+    typed, condition, target, mock_provider_manager, sample_quote, tmp_path,
+):
+    mock_provider_manager.get_quote.return_value = sample_quote
+    result, saved = await _alert(mock_provider_manager, tmp_path, typed)
+    assert result.success, result.text
+    assert [(a["condition"], a["target_value"]) for a in saved] == [(condition, target)]
+
+
+@pytest.mark.asyncio
+async def test_an_unknown_condition_is_refused(mock_provider_manager, tmp_path):
+    result, saved = await _alert(mock_provider_manager, tmp_path, "AAPL near 200")
+    assert not result.success
+    assert saved == []
