@@ -117,9 +117,6 @@ SEEDED = {
     "jev_enabled": False,
     "wsb_subreddit": "wallstreetbets",
     "wsb_indexable": False,
-    "MASSIVE_PRO": False,
-    "FRED_API_KEY": "fred-secret",
-    "admin_numbers": ["+15551234567", "9bd86151-d907-4ac4-b8ce-9822947f8ade"],
     "bot_name": "Sigil",
 }
 
@@ -136,8 +133,20 @@ def test_resubmitting_a_page_changes_nothing(admin, path):
     # always were); anything already stored must come back unchanged.
     changed = {k: (v, after.get(k)) for k, v in before.items() if after.get(k) != v}
     assert not changed
-    for secret in ("sk-secret-llm", "sk-secret-dt", "fred-secret"):
+    for secret in ("sk-secret-llm", "sk-secret-dt"):
         assert secret not in body
+
+
+def test_settings_page_offers_no_field_that_only_works_from_env(admin):
+    """Config reads these from the environment, so a field here would say
+    "Saved" and change nothing."""
+    _store, client = admin
+    body = client.get("/admin/settings").get_data(as_text=True)
+    for key in ("command_prefix", "admin_numbers", "webhook_secret", "MASSIVE_PRO",
+                "ALPHAVANTAGE_API_KEY", "POLYGON_API_KEY", "FINNHUB_API_KEY",
+                "TWELVEDATA_API_KEY", "FRED_API_KEY"):
+        assert f'name="{key}"' not in body
+    assert ".env" in body
 
 
 def test_llm_toggles_turn_off_and_on(admin):

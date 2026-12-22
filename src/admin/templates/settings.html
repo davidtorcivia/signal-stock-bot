@@ -8,9 +8,8 @@
    "Other" so a new setting can't silently disappear. #}
 {% set llm_prefixes = ("llm_", "jev_", "reactor_", "natural_response_", "deep_think_") %}
 {% set placed = [
-    "bot_name", "command_prefix", "user_rate_limit", "max_message_length", "admin_numbers", "webhook_secret",
+    "bot_name", "user_rate_limit", "max_message_length",
     "wsb_subreddit", "wsb_redlib_base_url", "wsb_public_base_url", "wsb_user_agent", "wsb_indexable",
-    "ALPHAVANTAGE_API_KEY", "POLYGON_API_KEY", "FINNHUB_API_KEY", "TWELVEDATA_API_KEY", "FRED_API_KEY", "MASSIVE_PRO",
     "group_context_messages", "ask_command_name",
 ] %}
 {% set other = [] %}
@@ -21,7 +20,7 @@
 <div class="page-head">
     <div>
         <h1>Settings</h1>
-        <p class="page-sub">Bot-wide options. Model settings are on the <a href="{{ url_for('admin.llm_page') }}">LLM page</a>.</p>
+        <p class="page-sub">Bot-wide options. Model settings are on the <a href="{{ url_for('admin.llm_page') }}">LLM page</a>. Admin numbers, provider API keys, the command prefix and the webhook secret are set in <code>.env</code> and apply after <code>docker compose up -d</code>.</p>
     </div>
 </div>
 
@@ -38,12 +37,6 @@
             {{ field("user_rate_limit", "User rate limit", values.get("user_rate_limit"), type="number", attrs='min="1"', hint="Messages per user per minute.") }}
             {{ field("max_message_length", "Max message length", values.get("max_message_length"), type="number", attrs='min="1"', hint="Longer inbound messages are dropped.") }}
         </div>
-        <div class="fields two">
-            {{ field("admin_numbers", "Admin numbers", (values.get("admin_numbers") or []) | join(", "),
-                     placeholder="+15551234567, +15559876543", hint="Comma-separated. Phone numbers or Signal UUIDs.") }}
-            {{ secret("webhook_secret", "Webhook secret", values.get("webhook_secret"),
-                      hint="signal-api sends no headers, so setting this rejects its webhook POSTs.") }}
-        </div>
     </section>
 
     <section class="section">
@@ -58,22 +51,6 @@
         <div class="toggles" style="margin-top: 12px;">
             {# Unset means indexable, matching WSBService. #}
             {{ toggle("wsb_indexable", "Let search engines index the site", true if values.get("wsb_indexable") is none else values.get("wsb_indexable"), off="false") }}
-        </div>
-    </section>
-
-    <section class="section">
-        <h2>Data providers <span class="badge warn" style="margin-left: 8px; vertical-align: 2px;">Restart to apply</span></h2>
-        <p class="section-desc">Saved now, used after the container restarts.</p>
-        <div class="fields">
-            {{ field("command_prefix", "Command prefix", values.get("command_prefix"), placeholder="!") }}
-            {% for key, label in [("ALPHAVANTAGE_API_KEY", "Alpha Vantage"), ("POLYGON_API_KEY", "Polygon"), ("FINNHUB_API_KEY", "Finnhub"),
-                                  ("TWELVEDATA_API_KEY", "Twelve Data"), ("FRED_API_KEY", "FRED")] %}
-                {{ secret(key, label ~ " API key", values.get(key)) }}
-            {% endfor %}
-        </div>
-        <div class="toggles" style="margin-top: 12px;">
-            {{ toggle("MASSIVE_PRO", "Massive pro plan", values.get("MASSIVE_PRO"), off="false",
-                      hint="Options chains come from Yahoo either way.") }}
         </div>
     </section>
 

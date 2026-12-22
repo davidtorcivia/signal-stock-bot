@@ -5,9 +5,8 @@ Two layers of configuration:
   * Config.from_env — static bootstrap values (read once at startup)
   * SettingsStore — live-editable overrides written by the admin UI
 
-Settings that require a restart to take effect (provider API keys,
-new provider registrations) still live in .env. The admin UI surfaces
-them for convenience but marks them as "restart required".
+Settings that require a restart to take effect (provider API keys, admin
+numbers, the command prefix, the webhook secret) live in .env only.
 """
 
 import json
@@ -25,8 +24,6 @@ LIVE_KEYS = {
     "bot_name",
     "user_rate_limit",
     "max_message_length",
-    "admin_numbers",
-    "webhook_secret",
     # LLM (phase 2) — all live
     "llm_enabled",
     "llm_base_url",
@@ -109,17 +106,6 @@ _LEGACY_DEPRECATED_KEYS = {
     "daily_oracle_group_id",
 }
 
-# Keys the admin UI exposes but that require a process restart.
-RESTART_KEYS = {
-    "command_prefix",
-    "ALPHAVANTAGE_API_KEY",
-    "POLYGON_API_KEY",
-    "FINNHUB_API_KEY",
-    "TWELVEDATA_API_KEY",
-    "FRED_API_KEY",
-    "MASSIVE_PRO",
-}
-
 # Movie/TV request chat (media_requests.py) — live, edited on admin → Media
 # rather than the generic settings page.
 MEDIA_KEYS = {
@@ -145,7 +131,7 @@ MEDIA_KEYS = {
 # Written by `!admin claude mute`, not shown on the settings form (a stale
 # form save would otherwise undo a mute).
 COMMAND_KEYS = {"anthropic_alerts_muted_until"}
-ALLOWED_KEYS = LIVE_KEYS | RESTART_KEYS | MEDIA_KEYS | COMMAND_KEYS
+ALLOWED_KEYS = LIVE_KEYS | MEDIA_KEYS | COMMAND_KEYS
 
 
 class SettingsStore:

@@ -369,7 +369,7 @@ Aliases: `!numbers`, `!num`. Pythagorean letter values; Y treated as consonant; 
 | `!cache stats` | View cache hit rates |
 | `!cache clear` | Flush all caches |
 
-Restricted to numbers in `ADMIN_NUMBERS`. The full admin surface lives in the [web UI](#admin-web-ui).
+Restricted to people listed in `ADMIN_NUMBERS`. The full admin surface lives in the [web UI](#admin-web-ui).
 
 ---
 
@@ -473,7 +473,7 @@ For internet exposure, put Caddy/nginx in front for TLS and set `SESSION_COOKIE_
 | Page | Purpose |
 |------|---------|
 | `/admin/` | Dashboard — uptime, requests/min, cache stats, provider health, deep-think usage, reactor stats, DB size, "Clear all caches" |
-| `/admin/settings` | Live-editable: bot name, rate limit, message length cap, admin numbers, webhook secret. Restart-required: command prefix, provider API keys |
+| `/admin/settings` | Live-editable: bot name, rate limit, message length cap, WSB digest site options. Admin numbers, provider API keys, command prefix and webhook secret are set in `.env` and apply after `docker compose up -d` |
 | `/admin/llm` | LLM provider config (incl. OpenRouter provider routing), reactor + natural-response, deep-think model, augmentation, tool-round cap |
 | `/admin/mcp` | Add / start / stop / delete MCP servers, view discovered tools (Pyodide auto-registered) |
 | `/admin/contexts` | Per-chat policy: command/MCP allow/deny, system prompt, LLM intent toggle, reactor / natural-response / deep-think / memory-writes flags |
@@ -878,7 +878,7 @@ Comparing $MSFT and $GOOGL today
 | `LOG_LEVEL` | No | `INFO` | Logging level |
 | `USER_RATE_LIMIT` | No | `30` | Max requests/min per user (live-editable) |
 | `MAX_MESSAGE_LENGTH` | No | `4000` | Reject inbound messages longer than this (live-editable) |
-| `ADMIN_NUMBERS` | No | — | Comma-separated phone numbers with admin privileges + 2FA recipient |
+| `ADMIN_NUMBERS` | No | — | Comma-separated phone numbers with admin privileges. The first one receives the 2FA code. A Signal UUID can be listed too, for people who hide their number |
 
 #### Provider API keys
 

@@ -37,7 +37,7 @@ from ..llm.mcp_broker import (
     MCP_DISCOVER_NAME,
     MCP_INVOKE_NAME,
 )
-from ..settings_store import ALLOWED_KEYS, LIVE_KEYS, RESTART_KEYS, SettingsStore
+from ..settings_store import ALLOWED_KEYS, LIVE_KEYS, SettingsStore
 from .auth import (
     SESSION_LIFETIME_SECONDS,
     AdminSessions,
@@ -443,7 +443,6 @@ def _register_dashboard_routes(
             "settings.html",
             values=values,
             live_keys=sorted(LIVE_KEYS - JEV_DEFAULTS.keys()),
-            restart_keys=sorted(RESTART_KEYS),
             saved=saved,
             error=error,
         )
@@ -1546,15 +1545,7 @@ def _apply_settings_form(store: SettingsStore, form) -> None:
         if _is_secret_key(key) and not raw:
             continue
 
-        if key == "admin_numbers":
-            if raw:
-                numbers = [n.strip() for n in raw.split(",") if n.strip()]
-                store.set(key, numbers)
-            else:
-                store.set(key, [])
-            continue
-
-        if key in ("MASSIVE_PRO", "wsb_indexable"):
+        if key == "wsb_indexable":
             store.set(key, raw.lower() in ("1", "true", "yes", "on"))
             continue
 

@@ -301,8 +301,8 @@ def test_dashboard_renders(tmp_path, monkeypatch):
 
 
 def test_mute_key_not_on_settings_form():
-    from src.settings_store import LIVE_KEYS, RESTART_KEYS
-    assert anthropic_backend.MUTE_KEY not in LIVE_KEYS | RESTART_KEYS
+    from src.settings_store import LIVE_KEYS
+    assert anthropic_backend.MUTE_KEY not in LIVE_KEYS
 
 
 def test_time_stamp_is_pinned_per_inbound_message():
