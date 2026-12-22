@@ -80,6 +80,7 @@ from ..llm.mcp_broker import (
 )
 from ..llm.prompt_cache import PromptCachePlan
 from ..llm.summarizer import render_summary_for_prompt
+from ..llm.resilience import LLMHTTPFailure
 from ..llm.prompt_compiler import (
     PromptCompiler,
     StablePromptBlock,
@@ -394,6 +395,22 @@ def _context_prompt_for(ctx) -> Optional[str]:
     if pinned is None or bot_id is None or pinned == bot_id:
         return prompt
     return None
+
+
+def _public_llm_error(error: LLMError) -> str:
+    """What the chat is told about a failed model call.
+
+    Provider response bodies and connection errors can carry account ids and
+    host names, so only the wordings we wrote ourselves pass through.
+    """
+    cause = error.__cause__
+    if (
+        (isinstance(cause, LLMHTTPFailure) and cause.status in (401, 429))
+        or isinstance(cause, asyncio.TimeoutError)
+        or isinstance(getattr(cause, "__cause__", None), asyncio.TimeoutError)
+    ):
+        return str(error)
+    return "I couldn't reach my model just now. Try again in a minute."
 
 
 def _recent_turns_text(prior: list[dict], turns: int = 6, chars: int = 600) -> str:
@@ -3973,7 +3990,7 @@ class AskCommand(BaseCommand):
             return CommandResult.error(f"LLM not configured: {e}")
         except LLMError as e:
             logger.warning(f"LLM error for {ctx.sender[-4:]}: {e}")
-            return CommandResult.error(str(e))
+            return CommandResult.error(_public_llm_error(e))
 
         # A finished chart or card is worth sending even when the model wrote
         # nothing. Silence is a valid choice for spontaneous and scheduled runs.

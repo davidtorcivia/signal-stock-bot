@@ -32,6 +32,7 @@ from src.bots.models import Bot
 from src.llm.client import DEFAULT_SYSTEM_PROMPT, LLMError
 from src.llm.history import ConversationHistory, format_history_timestamp
 from src.group_log import GroupMessageLog
+from src.llm.resilience import LLMHTTPFailure, LLMTransportFailure
 from src.commands.tools import BotCommandTools
 
 
@@ -1192,3 +1193,37 @@ def test_recent_turns_text_drops_replayed_image_bytes():
         {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}},
     ]}]
     assert _recent_turns_text(prior) == "user: look"
+
+
+def _chained(message, *causes):
+    """LLMError(message) raised from causes[0], raised from causes[1], ..."""
+    error = LLMError(message)
+    link = error
+    for cause in causes:
+        link.__cause__ = cause
+        link = cause
+    return error
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("error,shown", [
+    (_chained("LLM HTTP 502: user_2abcXYZ", LLMHTTPFailure(502, "")), None),
+    (_chained("Network error: Cannot connect to host 10.0.0.5:1234"), None),
+    (_chained("LLM network error: 10.0.0.5:1234",
+              LLMTransportFailure(""), OSError()), None),
+    (_chained("rejected the API key (401)", LLMHTTPFailure(401, "")), "(401)"),
+    (_chained("rate-limited (429)", LLMHTTPFailure(429, "")), "(429)"),
+    (_chained("hard timeout (75s)", asyncio.TimeoutError()), "hard timeout"),
+    (_chained("LLM network timeout",
+              LLMTransportFailure(""), asyncio.TimeoutError()), "network timeout"),
+])
+async def test_provider_error_details_stay_out_of_the_chat(error, shown):
+    ask = AskCommand(_ScriptedLLM(error), _NoopHistory())
+    result = await ask.execute(_ask_ctx("hello"))
+    assert not result.success
+    if shown:
+        assert shown in result.text
+    else:
+        assert result.text == (
+            "◇ I couldn't reach my model just now. Try again in a minute."
+        )
