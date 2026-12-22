@@ -1598,6 +1598,9 @@ class SignalHandler:
                         )
                     except Exception as fallback_e:
                         logger.error(f"Fallback DM failed: {fallback_e}")
+            else:
+                if target_group and result.success and not result.in_history:
+                    await self._note_post(target_group, result.text, effective_bot)
 
         if (group_id, message_ts) in getattr(self.dispatcher, "media_taken", ()):
             return  # a movie/TV request, already in hand
@@ -1752,6 +1755,12 @@ class SignalHandler:
             logger.error(
                 f"Multi-bot fan-out send failed for {getattr(bot, 'slug', None)}: {e}"
             )
+
+    async def _note_post(self, group_id: str, text: str, bot) -> None:
+        """Let the model see a command's output it didn't write itself."""
+        ask = getattr(self.dispatcher, "ask_command", None)
+        if ask is not None:
+            await ask.record_post(group_id, text, getattr(bot, "id", None))
 
     async def close(self):
         """Close the HTTP session"""

@@ -346,6 +346,7 @@ class OrdersWorker:
             # post-settle journaling from user-initiated or order-fire
             # !ask invocations.
             automation_source="settle",
+            history_text="[your options expired and settled]",
         )
         try:
             result = await self.ask.execute(ctx)
@@ -625,6 +626,7 @@ class OrdersWorker:
             # Tag any follow-up trades from this !ask as order-driven
             # so the trade ledger is honest about provenance.
             automation_source=SOURCE_ORDER,
+            history_text="[update on your resting orders]",
         )
         try:
             result = await self.ask.execute(ctx)

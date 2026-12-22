@@ -28,6 +28,7 @@ import logging
 import re
 from typing import Optional
 
+from ..chat_log import chat_log_schemas
 from ..emby import library_tool_schemas
 from ..memory import memory_tool_schemas
 from .deep_think import DeepThinkClient
@@ -78,6 +79,10 @@ FIRST decide whether this turn needs tools at all:
 - EXCEPTION: if `media_library_search` is in your tool list, then what to
   watch, whether a title is on the server, and what's new there are never
   small talk or opinion. Call it; the writer can't see the catalog.
+
+- EXCEPTION: if `chat_log` is in your tool list and the turn depends on what
+  was said earlier in the group ("what did I miss", "what did Dave say about
+  that") and the context you were given doesn't show it, call it.
 
 - Otherwise, USE THE TOOLS. Don't guess at a price, P/E, or recent event —
   fetch it. Chain calls when one finding leads to the next. Then write
@@ -150,6 +155,7 @@ class ToolBotClient(DeepThinkClient):
             schemas.extend(self.bot_tools.list_tools(policy=policy))
         schemas.extend(memory_tool_schemas(self.memory_store, policy))
         schemas.extend(library_tool_schemas(self.media_library, policy))
+        schemas.extend(chat_log_schemas(self.chat_log, policy))
 
         expandable = []
         skipped = []

@@ -103,6 +103,7 @@ _READ_ONLY_TOOLS = frozenset({
     "mcp__discover",
     "recall",
     "media_library_search",
+    "chat_log",
     "portfolio_status",
     "portfolio_options_chain",
     "portfolio_option_quote",

@@ -85,7 +85,8 @@ class GroupMessageLog:
                     text TEXT NOT NULL,
                     created_at REAL NOT NULL,
                     bot_id INTEGER,
-                    message_ts INTEGER
+                    message_ts INTEGER,
+                    in_history INTEGER
                 )
                 """
             )
@@ -105,6 +106,12 @@ class GroupMessageLog:
                 # same human turn exactly instead of comparing mutable text.
                 await db.execute(
                     "ALTER TABLE group_messages ADD COLUMN message_ts INTEGER"
+                )
+            if "in_history" not in cols:
+                # 0 marks a bot post that conversation history doesn't hold
+                # (command output, scheduled posts). NULL on every other row.
+                await db.execute(
+                    "ALTER TABLE group_messages ADD COLUMN in_history INTEGER"
                 )
             await db.execute(
                 "CREATE INDEX IF NOT EXISTS idx_group_msgs_time "
@@ -220,8 +227,12 @@ class GroupMessageLog:
         text: str,
         *,
         bot_id: Optional[int] = None,
+        in_history: bool = True,
     ) -> None:
         """Record one of the bot's own replies under the BOT_SENDER sentinel.
+
+        `in_history=False` marks a post that didn't come from !ask, so the
+        bot's own prompt has to show it: nothing else will.
 
         `bot_id` (when provided) records WHICH bot in a multi-bot group
         wrote the row — used by the renderer to attribute history with
@@ -242,9 +253,9 @@ class GroupMessageLog:
         async with aiosqlite.connect(self.db_path) as db:
             await db.execute(
                 "INSERT INTO group_messages "
-                "(group_id, sender, text, created_at, bot_id) "
-                "VALUES (?, ?, ?, ?, ?)",
-                (group_id, BOT_SENDER, text, now, bot_id),
+                "(group_id, sender, text, created_at, bot_id, in_history) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
+                (group_id, BOT_SENDER, text, now, bot_id, None if in_history else 0),
             )
             await db.execute(
                 "DELETE FROM group_messages WHERE created_at < ?",
@@ -290,7 +301,8 @@ class GroupMessageLog:
             return []
         async with db_session(self) as db:
             cursor = await db.execute(
-                """SELECT id, sender, text, created_at, bot_id, message_ts
+                """SELECT id, sender, text, created_at, bot_id, message_ts,
+                          in_history
                    FROM group_messages
                    WHERE group_id = ?
                    ORDER BY created_at DESC, id DESC
@@ -309,6 +321,7 @@ class GroupMessageLog:
                 "created_at": r[3],
                 "bot_id": r[4],
                 "message_ts": r[5],
+                "in_history": r[6] != 0,
             }
             for r in reversed(rows)
         ]

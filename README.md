@@ -23,6 +23,7 @@ A self-hosted Signal bot for real-time stock quotes, market data, technical anal
 ### Admin & Intelligence
 - **Admin web UI** at `/admin` — login + Signal-delivered 2FA, dashboard, predictions console, per-context editor, live event feed; live edits without restart
 - **LLM integration** — `!ask` with rolling per-context conversation history, OpenAI-compatible (works with OpenAI, OpenRouter, Groq, Anthropic-via-OR, Ollama, llama.cpp, etc.); always injects current UTC time + persona; supports OpenRouter provider pinning (preferred providers, no-fallback, sort axis) so latency-sensitive deployments can keep traffic on Cerebras/Groq
+- **Chat lookup tool** — in groups, the model can read back recent chat ("what did I miss?", "what did Dave say about X?") with `chat_log`. Needs **Group messages as context** above 0 on `/admin/llm`; covers up to 500 messages within the retention window
 - **Deep-think tool** — separate slower, smarter model exposed to the writer LLM via a `deep_think(question, context)` tool with its own toolkit, status messaging, and per-context budget caps
 - **MCP servers** — register and manage Model Context Protocol servers (stdio / SSE / HTTP) via the admin UI. Pyodide Python sandbox auto-registered + pre-warmed at boot so Sigil can run real numpy/pandas/scipy/yfinance computations on demand. `npx`, `uvx`, `git` available in the container
 - **LLM tool calling** — bot commands and MCP tools exposed as function calls; chart and tarot attachments bubble back into the chat
@@ -81,7 +82,7 @@ Send `!price AAPL` to your Signal number.
 
 | Command | Aliases | Description |
 |---------|---------|-------------|
-| `!price AAPL` | `!p` | Current price (supports batch: `!price AAPL MSFT GOOGL`) |
+| `!price AAPL` | `!p` | Current price, plus the pre-market or after-hours price when the market is shut (supports batch: `!price AAPL MSFT GOOGL`) |
 | `!quote AAPL` | `!q` | Detailed quote with OHLC, volume, market cap |
 | `!info AAPL` | `!i`, `!fund` | Company fundamentals (P/E, EPS, 52W range) |
 

@@ -69,6 +69,7 @@ class LLMClientFactory:
         self._mcp_manager = None
         self._memory_store = None
         self._media_library = None
+        self._chat_log = None
         self._subject_resolver = None
         self._lock = threading.RLock()
 
@@ -135,6 +136,7 @@ class LLMClientFactory:
                 client.memory_store = self._memory_store
                 client.subject_resolver = self._subject_resolver
                 client.media_library = self._media_library
+                client.chat_log = self._chat_log
                 self._deep_thinks[bot_id] = client
             return client
 
@@ -159,6 +161,7 @@ class LLMClientFactory:
                 client.memory_store = self._memory_store
                 client.subject_resolver = self._subject_resolver
                 client.media_library = self._media_library
+                client.chat_log = self._chat_log
                 self._tool_bots[bot_id] = client
             return client
 
@@ -191,6 +194,13 @@ class LLMClientFactory:
             self._media_library = library
             for client in [*self._deep_thinks.values(), *self._tool_bots.values()]:
                 client.media_library = library
+
+    def attach_chat_log(self, chat_log) -> None:
+        """Group-chat lookup for the same loops."""
+        with self._lock:
+            self._chat_log = chat_log
+            for client in [*self._deep_thinks.values(), *self._tool_bots.values()]:
+                client.chat_log = chat_log
 
     def attach_mcp_manager(self, mcp_manager) -> None:
         with self._lock:

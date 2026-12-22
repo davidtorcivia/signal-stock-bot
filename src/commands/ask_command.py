@@ -58,6 +58,7 @@ from ..options_symbols import (
     friendly_name as _opt_friendly_name,
     normalize_contract as _opt_normalize_contract,
 )
+from ..chat_log import CHAT_LOG_TOOL_NAME, chat_log_schemas, dispatch_chat_log
 from ..emby import LIBRARY_TOOL_NAME, dispatch_library_tool, library_tool_schemas
 from ..predictions import PredictionStore
 from ..llm import (
@@ -431,6 +432,10 @@ def _recent_turns_text(prior: list[dict], turns: int = 6, chars: int = 600) -> s
     return "\n".join(lines)
 
 
+# How much of a command's output later turns are shown.
+_POST_NOTE_CHARS = 600
+
+
 class AskCommand(BaseCommand):
     name = "ask"
     aliases = ["a"]
@@ -508,6 +513,7 @@ class AskCommand(BaseCommand):
         self.portfolio_journal = portfolio_journal
         # EmbyLibrary, set by main.py. The tool shows only in allowed chats.
         self.media_library = None
+        self.chat_log = None  # ChatLog, late-bound
         self.subject_resolver: Optional[SubjectResolver] = None
         # Optional DeepThinkClient — when set and the per-context policy
         # allows it, exposed to the writer LLM as a `deep_think` tool.
@@ -592,6 +598,21 @@ class AskCommand(BaseCommand):
 
     def _live_group_ctx(self) -> int:
         return self.llm.store.get_int("group_context_messages", 0, min_value=0)
+
+    async def record_post(
+        self, group_id: str, text: str, bot_id: Optional[int] = None,
+    ) -> None:
+        """Show later turns something the bot posted outside !ask."""
+        if self.group_log is None or not text or self._live_group_ctx() <= 0:
+            return
+        if len(text) > _POST_NOTE_CHARS:
+            text = text[:_POST_NOTE_CHARS] + "…"
+        try:
+            await self.group_log.append_bot(
+                group_id, text, bot_id=bot_id, in_history=False,
+            )
+        except Exception as e:
+            logger.error(f"Failed to note a post in the group log: {e}")
 
     def _live_max_tool_rounds(self) -> int:
         return self.llm.store.get_int(
@@ -882,7 +903,12 @@ class AskCommand(BaseCommand):
             normalize_signal_text(m.get("text") or "").strip()
             for m in msgs
         ]
-        enriched = await asyncio.gather(*(self._enrich(t) for t in raw_texts))
+        async def _expand(msg: dict, text: str) -> str:
+            # Command output is already the substance; fetching every link in
+            # a !news list would only slow the reply and bury the headlines.
+            return await self._enrich(text) if msg.get("in_history", True) else text
+
+        enriched = await asyncio.gather(*map(_expand, msgs, raw_texts))
 
         # Multi-bot attribution: each BOT_SENDER row carries the writing
         # bot's id (or NULL on legacy rows). The renderer looks up that
@@ -931,10 +957,17 @@ class AskCommand(BaseCommand):
                 # turns as this bot's), so they're skipped too. CO-bots'
                 # rows (a different bot_id) stay — they're filtered out of
                 # THIS bot's history, so group_context is their only home.
+                #
+                # A post made outside !ask (command output, a scheduled
+                # draw) isn't in history, so this is the only copy.
                 row_bot_id = m.get("bot_id")
-                if row_bot_id == active_bot_id or row_bot_id is None:
+                own = row_bot_id == active_bot_id or row_bot_id is None
+                if own and m.get("in_history", True):
                     continue
-                label = f"Bot: {_bot_row_label(row_bot_id)}"
+                label = (
+                    "You posted" if own
+                    else f"Bot: {_bot_row_label(row_bot_id)}"
+                )
                 role = "assistant"
             else:
                 label = self._sender_label(m["sender"])
@@ -1218,6 +1251,7 @@ class AskCommand(BaseCommand):
                 schemas.append(_DEEP_THINK_TOOL_SCHEMA)
         schemas.extend(memory_tool_schemas(self.memory_store, policy))
         schemas.extend(library_tool_schemas(getattr(self, "media_library", None), policy))
+        schemas.extend(chat_log_schemas(getattr(self, "chat_log", None), policy))
         # predict_self: the bot's own prediction logging tool. Distinct from
         # `bot__predict` (which the writer can already invoke to log a
         # prediction on the asker's behalf) — this one authors as the bot
@@ -2716,6 +2750,8 @@ class AskCommand(BaseCommand):
                 content = await dispatch_library_tool(
                     self.media_library, args, caller_ctx,
                 )
+            elif name == CHAT_LOG_TOOL_NAME:
+                content = await dispatch_chat_log(self.chat_log, args, caller_ctx)
             elif is_deep_think:
                 # Policy gate is also checked when filtering schemas in
                 # _collect_tools, but a writer that hallucinates the tool
@@ -3262,6 +3298,9 @@ class AskCommand(BaseCommand):
                     "Never claim their statements as your own, never "
                     "attribute them to a human, and never answer on their "
                     "behalf.\n"
+                    "- Lines in <group_context> labeled `[turn ID; You posted, "
+                    "...UTC]` are yours: command output or a scheduled post "
+                    "you put in the chat.\n"
                     "- `<current_message ... follows=\"ID\">` points to the "
                     "most recent visible turn. For unquoted follow-ups such "
                     "as 'what does that mean?', resolve 'that' against the "
@@ -3775,6 +3814,16 @@ class AskCommand(BaseCommand):
                     "add or replace titles yourself, so never claim you did."
                 )
 
+            chat_log_directive = ""
+            if chat_log_schemas(self.chat_log, ctx.policy):
+                chat_log_directive = (
+                    "<group_context> only holds what was said since your last "
+                    "reply. When a question turns on anything earlier in the "
+                    "room (what someone missed, who said what, what a person "
+                    f"thinks of X), call `{CHAT_LOG_TOOL_NAME}` before "
+                    "answering or saying you don't know."
+                )
+
             prompt_override = _context_prompt_for(ctx)
             writer = self._llm_for(ctx)
             base_system_prompt = writer._resolve_system_prompt(
@@ -3821,6 +3870,7 @@ class AskCommand(BaseCommand):
                 StablePromptBlock("mcp_broker", _wrap_xml("mcp_broker", mcp_broker_directive)),
                 StablePromptBlock("memory_tools", _wrap_xml("memory_tools", memory_directive)),
                 StablePromptBlock("media_library", _wrap_xml("media_library", library_directive)),
+                StablePromptBlock("chat_log", _wrap_xml("chat_log", chat_log_directive)),
                 StablePromptBlock("python_tool", _wrap_xml("python_tool", python_tool_directive)),
             ]
 
@@ -3828,7 +3878,7 @@ class AskCommand(BaseCommand):
                 tool_blocks = {
                     "tarot_tool", "iching_tool", "portfolio_journal",
                     "deep_think_tool", "mcp_broker", "memory_tools",
-                    "media_library", "python_tool",
+                    "media_library", "chat_log", "python_tool",
                 }
                 stable_system_blocks = [
                     block for block in stable_system_blocks
@@ -4104,6 +4154,19 @@ class AskCommand(BaseCommand):
         if not answer:
             return CommandResult.error("LLM returned no answer.")
 
+        # A check-in that traded nothing isn't posted, so it was never said.
+        if (
+            ctx.automation_source == SOURCE_CRON
+            and ctx.portfolio_mutation_count == 0
+        ):
+            return CommandResult(
+                text=answer, attachments=attachments or None, styled=True,
+            )
+
+        if ctx.history_text:
+            question = ctx.history_text
+            user_hash = sender_tail = None
+
         try:
             # Store the raw question (no prefix) + sender_tail separately; the
             # load path re-adds the prefix when replaying in a group context.
@@ -4221,4 +4284,5 @@ class AskCommand(BaseCommand):
             success=True,
             attachments=attachments or None,
             styled=True,
+            in_history=True,
         )

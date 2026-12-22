@@ -345,6 +345,7 @@ class TradingCronWorker:
             # Tag the trade source so portfolio tool calls inside this
             # ask invocation get logged as cron-driven, not reactive.
             automation_source=SOURCE_CRON,
+            history_text=f"[scheduled portfolio check: {slot}]",
         )
         try:
             result = await self.ask.execute(ctx)

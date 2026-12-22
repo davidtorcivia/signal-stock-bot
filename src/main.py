@@ -873,6 +873,14 @@ def build_app(config: Config):
     deep_think_client.memory_store = memory_store
     deep_think_client.subject_resolver = ask_command.subject_resolver
 
+    from .chat_log import ChatLog
+    ask_command.chat_log = ChatLog(
+        group_log, settings_store,
+        name_registry=name_registry, bot_registry=bot_registry,
+    )
+    deep_think_client.chat_log = ask_command.chat_log
+    llm_factory.attach_chat_log(ask_command.chat_log)
+
     logger.info(f"Registered {len(dispatcher.get_commands())} command(s)")
 
     # SignalHandlerPool: one SignalHandler (and one poller, started below) per

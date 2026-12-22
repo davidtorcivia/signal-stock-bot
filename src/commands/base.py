@@ -59,6 +59,9 @@ class CommandContext:
     # portfolio tool handler reads this to tag trades with their actual
     # provenance (cron vs reactive) instead of always claiming "reactive".
     automation_source: Optional[str] = None
+    # What conversation history records in place of the question, when the
+    # question is a scheduler's instructions rather than something said.
+    history_text: Optional[str] = None
     # Incremented by the portfolio tool dispatcher each time a mutating
     # tool (buy/sell/place_order/cancel_order) succeeds during this
     # command. The trading cron reads this to suppress the chat post
@@ -131,6 +134,7 @@ class CommandResult:
     attachments: Optional[list[str]] = None  # Base64-encoded images
     dm_only: bool = False  # If True, send as DM even in group chat
     styled: bool = False   # If True, text contains markdown to be Signal-styled
+    in_history: bool = False  # True when !ask already recorded this reply
 
     @classmethod
     def error(cls, message: str) -> "CommandResult":

@@ -300,6 +300,7 @@ class DailyOracleWorker:
             group_id, ctx_policy, f"!ask {prompt}", "ask",
             args=[prompt],
         )
+        ctx.history_text = f"[scheduled post: {self._oracle_header(oracle).rstrip(':')}]"
         result = await self.ask.execute(ctx)
         if not result or not result.success:
             logger.warning(
@@ -379,8 +380,15 @@ class DailyOracleWorker:
             recipient="", message=body, group_id=group_id,
             attachments=attachments, styled=False,
         )
+        await self._note_post(ctx_policy, group_id, body)
         await self.wsb_service.mark_posted(payload.date, True)
         return True
+
+    async def _note_post(self, policy, group_id: str, body: str) -> None:
+        """Let the model see a post it didn't write through !ask."""
+        if self.ask is not None:
+            bot = self._resolve_bot(policy)
+            await self.ask.record_post(group_id, body, getattr(bot, "id", None))
 
     async def _fire_wsb(self, oracle, ctx_policy, group_id) -> bool:
         """wsb_digest oracle: produce the digest + publish, then post a teaser
@@ -527,6 +535,7 @@ class DailyOracleWorker:
             attachments=result.attachments,
             styled=False,
         )
+        await self._note_post(policy, group_id, body)
         logger.info(
             f"Oracle #{oracle.id} ({oracle.kind}) posted to ...{group_id[-8:]}"
         )

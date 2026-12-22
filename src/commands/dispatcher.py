@@ -818,7 +818,8 @@ class CommandDispatcher:
         return CommandResult(
             text=merged_text,
             success=all(r.success for r in results if r),
-            attachments=merged_attachments
+            attachments=merged_attachments,
+            in_history=any(r.in_history for r in results if r),
         )
 
     def _looks_like_query(self, text: str) -> bool:

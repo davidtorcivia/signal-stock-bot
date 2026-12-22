@@ -103,7 +103,10 @@ async def bot(tmp_path, signal_api):
     def sends():
         return [(s["number"], s["message"]) for s in signal_api.sent]
 
-    yield SimpleNamespace(receive=receive, disable=disable, sends=sends, pool=pool)
+    yield SimpleNamespace(
+        receive=receive, disable=disable, sends=sends, pool=pool,
+        dispatcher=dispatcher,
+    )
     for phone in (SIGIL, ARTAUD):
         await pool.for_phone(phone).close()
 
@@ -180,6 +183,37 @@ async def test_fallback_dm_comes_from_the_bot_that_answered(bot, signal_api, mon
     [(number, text)] = bot.sends()
     assert number == ARTAUD
     assert text.startswith("this is artaud") and "Replied privately" in text
+
+
+async def test_only_what_reached_the_group_is_noted_for_the_model(
+    bot, signal_api, monkeypatch,
+):
+    noted = []
+
+    async def record_post(group_id, text, bot_id):
+        noted.append((group_id, text))
+    bot.dispatcher.ask_command = SimpleNamespace(record_post=record_post)
+    reply = CommandResult.ok("the card")
+
+    async def execute(self, ctx):
+        return reply
+    monkeypatch.setattr(WhoCommand, "execute", execute)
+
+    await bot.receive(SIGIL, "!who", group=GROUP)
+    assert [text for _, text in noted] == ["the card"]
+
+    for reply in (
+        CommandResult(text="private", dm_only=True),
+        CommandResult.error("failed"),
+        CommandResult(text="from ask", in_history=True),
+    ):
+        await bot.receive(SIGIL, "!who", group=GROUP)
+    reply = CommandResult.ok("in a DM")
+    await bot.receive(SIGIL, "!who")
+    signal_api.fail_groups = True
+    reply = CommandResult.ok("undelivered")
+    await bot.receive(SIGIL, "!who", group=GROUP)
+    assert len(noted) == 1
 
 
 @pytest.mark.parametrize("secret", ["s3cret", "sécret"])
