@@ -133,6 +133,12 @@ MEDIA_KEYS = {
     "sonarr_api_key",
     "sonarr_quality_profile_id",
     "media_alert_recipient",
+    "media_versions_enabled",
+    "media_version_any_quality",
+    "emby_url",
+    "emby_api_key",
+    "emby_user_id",
+    "media_search_contexts",
 }
 
 # All keys that the admin UI is allowed to write. Anything else is rejected.

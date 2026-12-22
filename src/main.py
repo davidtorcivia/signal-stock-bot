@@ -1153,15 +1153,22 @@ def build_app(config: Config):
     # Movie/TV request chats: screen with JEV, add to Radarr/Sonarr, and
     # track with ⏳ → ✅ reactions. Always wired; idle until enabled on
     # admin → Media (every setting there is live).
+    from .emby import EmbyLibrary
     from .media_requests import MediaRequests
+    media_library = EmbyLibrary(settings_store)
     media_requests = MediaRequests(
         settings_store=settings_store,
         llm=llm_client,
         jev=llm_factory.jev,
         signal_pool=signal_pool,
         state_path=str(Path(config.watchlist_db_path).parent / "media_requests.json"),
+        library=media_library,
     )
     dispatcher.media_requests = media_requests
+    # The bots' media_library_search tool, in the chats admin → Media allows.
+    ask_command.media_library = media_library
+    deep_think_client.media_library = media_library
+    llm_factory.attach_media_library(media_library)
     asyncio.run_coroutine_threadsafe(media_requests.run_forever(), loop)
 
     # Daily oracle worker — per-context, multi-oracle. Each enabled

@@ -12,7 +12,7 @@ import logging
 import re
 import time
 from typing import Any, Optional
-from collections import defaultdict
+from collections import defaultdict, deque
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
@@ -150,6 +150,9 @@ class CommandDispatcher:
         self.signal_handler: Any = None
         self.signal_pool: Any = None
         self.media_requests: Any = None  # late-bound by main.py when configured
+        # (group, timestamp) of messages it took, so a second bot addressed
+        # in the same message doesn't answer too.
+        self.media_taken: deque = deque(maxlen=50)
         self.commands: dict[str, BaseCommand] = {}
         self._rate_limiter = UserRateLimiter(limit=rate_limit)
         self._corn_cooldown: dict[str, float] = {}  # sender -> last triggered timestamp
@@ -315,17 +318,23 @@ class CommandDispatcher:
                 named=policy.kind != "default",
             ))
 
-        # Movie/TV request chat: everything that isn't a command or a
-        # mention belongs to the request handler (handed off below, after
+        # Movie/TV request chat: everything that isn't a command or meant
+        # for a bot belongs to the request handler (handed off below, after
         # the group log and rate limit). The reactor is skipped for these so
         # it can't overwrite the ⏳/✅ status reaction with its own pick.
         media_request = (
             self.media_requests is not None
             and bool(target_timestamp)
             and self.media_requests.handles(group_id)
-            and not mentioned
             and not message.strip().startswith(self.prefix)
         )
+        if media_request and mentioned:
+            # Replying "get it in 4K" to the bot's "it's already on the
+            # server" counts as a mention, but it's still a request.
+            media_request = await self.media_requests.claims(
+                message, group_id, sender, quote_text,
+                bot_answers=bool(getattr(policy, "llm_intent", False)),
+            )
 
         # Fire-and-forget emoji reactor (groups only). Runs in parallel with
         # the rest of dispatch — never blocks command execution and never
@@ -434,13 +443,14 @@ class CommandDispatcher:
 
         if media_request:
             import asyncio
+            self.media_taken.append((group_id, target_timestamp))
             handler = self.signal_handler
             if self.signal_pool is not None:
                 handler = self.signal_pool.for_bot(self._resolve_bot(
                     group_id, policy=policy, addressed_bot=addressed_bot,
                 ))
             asyncio.create_task(self.media_requests.handle(
-                handler, sender, message, group_id, target_timestamp,
+                handler, sender, message, group_id, target_timestamp, quote_text,
             ))
             return None
         
@@ -563,7 +573,11 @@ class CommandDispatcher:
                     inbound_audio=inbound_audio or [],
                 )
                 try:
-                    return await self.ask_command.execute(synthetic_ctx)
+                    answer = await self.ask_command.execute(synthetic_ctx)
+                    if (self.media_requests is not None and answer is not None
+                            and self.media_requests.handles(group_id)):
+                        self.media_requests.heard(group_id, answer.text or "")
+                    return answer
                 except Exception as e:
                     logger.exception(f"llm_intent routing failed: {e}")
                     # Fall through to the NLP path below

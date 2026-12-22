@@ -1601,13 +1601,14 @@ def _register_media_routes(
                     error = str(e)
 
         values = {k: settings_store.get(k, d) for k, d in MEDIA_DEFAULTS.items()}
-        keys_set = {p: bool(values[f"{p}_api_key"]) for p in ("radarr", "sonarr")}
-        values["radarr_api_key"] = values["sonarr_api_key"] = ""
+        keys_set = {p: bool(values[f"{p}_api_key"]) for p in ("radarr", "sonarr", "emby")}
+        values["radarr_api_key"] = values["sonarr_api_key"] = values["emby_api_key"] = ""
 
-        groups = [
-            c for c in _run_on_loop(loop, context_registry.list())
-            if c.kind == "group"
-        ]
+        contexts = _run_on_loop(loop, context_registry.list())
+        groups = [c for c in contexts if c.kind == "group"]
+        # The shared default rows stay out: ticking one would open the
+        # catalog to every DM nobody has set up.
+        chats = [c for c in contexts if c.kind in ("group", "dm")]
         labels = {c.key: c.label or c.key[:12] for c in groups}
 
         media = getattr(dispatcher, "media_requests", None)
@@ -1623,13 +1624,22 @@ def _register_media_routes(
                 found = f"{type(e).__name__}: {e}"
             if found is not None:
                 profiles[prefix] = found
+        emby_users = None
+        library = getattr(media, "library", None)
+        if library is not None:
+            try:
+                emby_users = _run_on_loop(loop, library.users(), timeout=8)
+            except Exception as e:
+                emby_users = f"{type(e).__name__}: {e}"
 
         now = time.time()
         pending = [
             {
                 "group": labels.get(p["group_id"], p["group_id"][:12]),
                 "titles": [
-                    it["title"] + (" ✓" if it.get("done") else "")
+                    it["title"]
+                    + (" (new copy)" if it.get("swap") else "")
+                    + (" ✓" if it.get("done") else "")
                     for it in p["items"]
                 ],
                 "requested": _ago(p.get("requested_at", now), now),
@@ -1645,6 +1655,8 @@ def _register_media_routes(
             values=values,
             keys_set=keys_set,
             groups=groups,
+            chats=chats,
+            emby_users=emby_users,
             profiles=profiles,
             pending=pending,
             now=now,
@@ -1658,6 +1670,10 @@ def _apply_media_form(store: SettingsStore, form) -> None:
     updates = {
         "media_requests_enabled": form.get("media_requests_enabled") == "on",
         "media_request_groups": form.getlist("media_request_groups"),
+        "media_versions_enabled": form.get("media_versions_enabled") == "on",
+        "media_version_any_quality": form.get("media_version_any_quality") == "on",
+        "media_search_contexts": form.getlist("media_search_contexts"),
+        "emby_user_id": (form.get("emby_user_id") or "").strip(),
     }
     try:
         updates["media_poll_minutes"] = max(1, int(form.get("media_poll_minutes") or 10))
@@ -1667,7 +1683,7 @@ def _apply_media_form(store: SettingsStore, form) -> None:
     if alert and not re.fullmatch(r"\+\d{8,15}", alert):
         raise ValueError("Outage alert number must look like +16785551234")
     updates["media_alert_recipient"] = alert
-    for prefix in ("radarr", "sonarr"):
+    for prefix in ("radarr", "sonarr", "emby"):
         url = (form.get(f"{prefix}_url") or "").strip()
         parsed = urlparse(url)
         if url and (parsed.scheme not in ("http", "https") or not parsed.hostname):
@@ -1676,6 +1692,8 @@ def _apply_media_form(store: SettingsStore, form) -> None:
         key = (form.get(f"{prefix}_api_key") or "").strip()
         if key:  # blank keeps the stored key
             updates[f"{prefix}_api_key"] = key
+        if prefix == "emby":
+            continue
         profile = (form.get(f"{prefix}_quality_profile_id") or "").strip()
         updates[f"{prefix}_quality_profile_id"] = int(profile) if profile.isdigit() else None
     for k, v in updates.items():

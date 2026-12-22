@@ -1561,6 +1561,9 @@ class SignalHandler:
                     except Exception as fallback_e:
                         logger.error(f"Fallback DM failed: {fallback_e}")
 
+        if (group_id, message_ts) in getattr(self.dispatcher, "media_taken", ()):
+            return  # a movie/TV request, already in hand
+
         # Multi-bot fan-out: when ONE message explicitly addresses more
         # than one bot ("@Sigil @Artaud thoughts?"), the block above
         # answered as the PRIMARY bot only. Trigger the other addressed

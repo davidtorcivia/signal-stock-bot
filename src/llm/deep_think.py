@@ -43,6 +43,7 @@ from ..bots.settings import (
     resolve_setting,
 )
 from ..cache import get_metrics
+from ..emby import LIBRARY_TOOL_NAME, dispatch_library_tool, library_tool_schemas
 from ..memory import dispatch_memory_tool, memory_tool_schemas
 from . import anthropic_backend
 from .client import _ensure_reasoning_content, _extract_cache_tokens
@@ -158,6 +159,7 @@ class DeepThinkClient:
         # aren't exposed and remember/recall/forget aren't dispatched.
         self.memory_store = None
         self.subject_resolver = None
+        self.media_library = None  # EmbyLibrary, late-bound the same way
         self.durable_tool_ledger = DurableToolLedger()
         # Rolling log for the admin dashboard. (ts, question, latency_ms,
         # model, tokens_in, tokens_out, ok, error_msg, user_tail, group_id,
@@ -587,6 +589,7 @@ class DeepThinkClient:
         if broker_should_be_exposed(self.mcp_manager, policy):
             schemas.extend(MCP_BROKER_TOOLS)
         schemas.extend(memory_tool_schemas(self.memory_store, policy))
+        schemas.extend(library_tool_schemas(getattr(self, "media_library", None), policy))
         # Match the writer's canonical ordering. Session restart order should
         # not rewrite an otherwise identical request prefix.
         schemas.sort(
@@ -819,6 +822,8 @@ class DeepThinkClient:
                     name=str(args.get("name") or ""),
                     arguments=args.get("arguments"),
                 )
+            elif name == LIBRARY_TOOL_NAME:
+                content = await dispatch_library_tool(self.media_library, args, caller_ctx)
             elif name in ("remember", "recall", "forget"):
                 if caller_ctx is None:
                     content = "(memory unavailable: no caller context)"

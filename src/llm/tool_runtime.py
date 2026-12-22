@@ -89,6 +89,7 @@ class ToolCallLedger:
 _READ_ONLY_TOOLS = frozenset({
     "mcp__discover",
     "recall",
+    "media_library_search",
     "portfolio_status",
     "portfolio_options_chain",
     "portfolio_option_quote",

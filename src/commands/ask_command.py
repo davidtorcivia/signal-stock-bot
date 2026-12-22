@@ -58,6 +58,7 @@ from ..options_symbols import (
     friendly_name as _opt_friendly_name,
     normalize_contract as _opt_normalize_contract,
 )
+from ..emby import LIBRARY_TOOL_NAME, dispatch_library_tool, library_tool_schemas
 from ..predictions import PredictionStore
 from ..llm import (
     LLMClient,
@@ -470,6 +471,8 @@ class AskCommand(BaseCommand):
         # separate from MemoryStore: the journal is paragraph-style
         # narrative, MemoryStore is structured key-value facts.
         self.portfolio_journal = portfolio_journal
+        # EmbyLibrary, set by main.py. The tool shows only in allowed chats.
+        self.media_library = None
         self.subject_resolver: Optional[SubjectResolver] = None
         # Optional DeepThinkClient — when set and the per-context policy
         # allows it, exposed to the writer LLM as a `deep_think` tool.
@@ -1137,6 +1140,7 @@ class AskCommand(BaseCommand):
             if dt_status.get("ready") and policy_ok and bot_ok:
                 schemas.append(_DEEP_THINK_TOOL_SCHEMA)
         schemas.extend(memory_tool_schemas(self.memory_store, policy))
+        schemas.extend(library_tool_schemas(getattr(self, "media_library", None), policy))
         # predict_self: the bot's own prediction logging tool. Distinct from
         # `bot__predict` (which the writer can already invoke to log a
         # prediction on the asker's behalf) — this one authors as the bot
@@ -2540,6 +2544,7 @@ class AskCommand(BaseCommand):
         is_memory = name in ("remember", "recall", "forget") and (
             self.memory_store is not None
         )
+        is_library = name == LIBRARY_TOOL_NAME
         is_predict_self = (
             name == "predict_self" and self.prediction_store is not None
         )
@@ -2587,6 +2592,10 @@ class AskCommand(BaseCommand):
             elif is_memory:
                 content = await self._handle_memory_tool(
                     name, args, caller_ctx
+                )
+            elif is_library:
+                content = await dispatch_library_tool(
+                    self.media_library, args, caller_ctx,
                 )
             elif is_deep_think:
                 # Policy gate is also checked when filtering schemas in
@@ -3557,6 +3566,16 @@ class AskCommand(BaseCommand):
                     "this chat may have stored about someone."
                 )
 
+            library_directive = ""
+            if library_tool_schemas(self.media_library, ctx.policy):
+                library_directive = (
+                    f"This chat shares a movie and TV server. If `{LIBRARY_TOOL_NAME}` "
+                    "is among your tools: call it before recommending something "
+                    "to watch or saying whether a title is on the server, and "
+                    "only name titles it returned as being there. You can't "
+                    "add or replace titles yourself, so never claim you did."
+                )
+
             prompt_override = _context_prompt_for(ctx)
             writer = self._llm_for(ctx)
             base_system_prompt = writer._resolve_system_prompt(
@@ -3602,6 +3621,7 @@ class AskCommand(BaseCommand):
                 StablePromptBlock("deep_think_tool", _wrap_xml("deep_think_tool", deep_think_directive)),
                 StablePromptBlock("mcp_broker", _wrap_xml("mcp_broker", mcp_broker_directive)),
                 StablePromptBlock("memory_tools", _wrap_xml("memory_tools", memory_directive)),
+                StablePromptBlock("media_library", _wrap_xml("media_library", library_directive)),
                 StablePromptBlock("python_tool", _wrap_xml("python_tool", python_tool_directive)),
             ]
 

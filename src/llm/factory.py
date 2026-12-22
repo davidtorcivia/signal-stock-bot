@@ -68,6 +68,7 @@ class LLMClientFactory:
         self._bot_tools = None
         self._mcp_manager = None
         self._memory_store = None
+        self._media_library = None
         self._subject_resolver = None
         self._lock = threading.RLock()
 
@@ -133,6 +134,7 @@ class LLMClientFactory:
                 )
                 client.memory_store = self._memory_store
                 client.subject_resolver = self._subject_resolver
+                client.media_library = self._media_library
                 self._deep_thinks[bot_id] = client
             return client
 
@@ -156,6 +158,7 @@ class LLMClientFactory:
                 )
                 client.memory_store = self._memory_store
                 client.subject_resolver = self._subject_resolver
+                client.media_library = self._media_library
                 self._tool_bots[bot_id] = client
             return client
 
@@ -181,6 +184,13 @@ class LLMClientFactory:
             ):
                 client.memory_store = memory_store
                 client.subject_resolver = subject_resolver
+
+    def attach_media_library(self, library) -> None:
+        """Emby search for the same loops; exposed per chat by its allow-list."""
+        with self._lock:
+            self._media_library = library
+            for client in [*self._deep_thinks.values(), *self._tool_bots.values()]:
+                client.media_library = library
 
     def attach_mcp_manager(self, mcp_manager) -> None:
         with self._lock:

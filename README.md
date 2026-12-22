@@ -33,6 +33,7 @@ A self-hosted Signal bot for real-time stock quotes, market data, technical anal
 - **Twitter / X URL expansion** — pasted tweet links auto-resolve to text via fxtwitter so the LLM sees what users shared
 - **Predictions game** — `!predict <claim> by <date>`, multi-user consensus `!resolve`, leaderboard, auto-resolver (cron + Sigil with research tools); LLM tools `predict_self` / `predict_for(subject)` / `predict_update(id)` so the bot can stake its own forecasts, log on behalf of a chat member, or fix mis-extracted claims within a 15-min grace window
 - **Per-context daily oracles** — each group can have any number of scheduled posts (tarot draw / I Ching cast / pre-market check / closing recap / freeform). Schedules are sunrise/sunset (NYC anchor) ± offset minutes or fixed clock time in any IANA timezone, with optional weekdays-only filter. Heuristic prepopulation seeds sensible defaults based on context labels
+- **Movie & TV requests** — chosen groups request titles through Radarr/Sonarr, swap in another version, report missing or corrupted files, and get suggestions from your Emby catalog
 - **Divination** — `!tarot` (Rider-Waite-Smith deck), `!iching` (King-Wen 64 hexagrams), `!numerology` (Pythagorean — life path / personal year / expression / soul urge / personality, master numbers preserved)
 
 ---
@@ -478,6 +479,7 @@ For internet exposure, put Caddy/nginx in front for TLS and set `SESSION_COOKIE_
 | `/admin/contexts/<id>` | Edit one context **and** manage its daily oracles (kind, schedule, offset/clock, weekdays-only, prompt) |
 | `/admin/contexts/<id>/memories` | Browse / add / edit / delete the per-context memory store rows |
 | `/admin/predictions` | Aggregate counters, per-context leaderboards, upcoming deadlines, recent feed; per-row "resolve now" / "override verdict" / "revert to pending" actions |
+| `/admin/media` | Request groups, Radarr / Sonarr / Emby connections, file swapping, which chats can search Emby, pending requests |
 | `/admin/users` | Map sender hashes → display names so attribution + memory subjects work without users typing their own name |
 | `/admin/live` | Live event stream (SSE) — every inbound message, command result, reactor decision, prediction resolution, oracle post |
 
@@ -611,6 +613,40 @@ A polymarket-style on-chat prediction registry: anyone can log a dated claim, th
 ### Leaderboard
 
 `!leaderboard` ranks chat members by accuracy on resolved (`right` + `wrong`) predictions. `unclear` and `expired` rows don't count. Sigil shows up on the leaderboard as its own row when it stakes via `predict_self`. The web view at `/admin/predictions` adds aggregate counters, per-context leaderboards, upcoming deadlines, and per-row admin actions (resolve-now via Sigil, override verdict + note, revert to pending).
+
+---
+
+## Movie & TV Requests
+
+In the groups you pick on **Admin → Media**, plain messages (no `!`, no mention) go to Radarr, Sonarr and Emby. Everything on that page applies live.
+
+| Say | What happens |
+|-----|--------------|
+| "Dune part two and severance s2" | Adds and searches |
+| "get heat in 4K", "the director's cut of X", "X in French" | Finds a matching release and replaces the current file once it imports |
+| "severance s2e4 is corrupted", "no sound on Heat" | Same, avoiding every release already tried for it |
+| "this ep is missing" | Searches for it. If Radarr/Sonarr think it's already there, they recheck the disk and Emby rescans |
+| "is Heat on there?", "something funny under two hours?" | Answers from your Emby catalog, and never adds anything |
+
+Replying to an earlier message, or having just named the title, is enough for "this ep"; otherwise the bot asks which one.
+
+Reactions: 🔍 searching for another copy, ⏳ requested, ✅ on the server, ❓ not found or needs an answer, ⚠️ Radarr/Sonarr unreachable (retried).
+
+### Swapping files
+
+- **Set a recycle bin** in Radarr and Sonarr (Settings → Media Management). Without one, the replaced file is deleted for good.
+- The current file stays until the new one has imported. If the download fails, the bot tries another release, up to three in all.
+- Radarr and Sonarr won't import a file that isn't an upgrade, so the bot imports it by hand when that is the *only* objection and the file really is the resolution its release claimed. Anything else goes to the alert number, or the group if none is set.
+- "Add Heat in 1080p" leaves an existing 4K file alone; asking to replace it doesn't.
+- **Allow qualities outside the quality profile** lets "in 4K" work on a 1080p profile. Radarr/Sonarr may later replace a swapped file if their profile prefers something else.
+- Whole seasons are swapped as season packs. A particular version of a show can only be requested once the show is in Sonarr.
+- Anyone in a request group can swap files. **Swap files on request** turns it off (reports of missing files still work).
+
+### Emby
+
+Add the URL, an API key (Dashboard → Advanced → API Keys) and the user to browse as. The bot sees exactly what that user can, so a non-admin user limited to the libraries you share is safest. Search stays off until a user is picked.
+
+Request groups can search automatically. Tick other groups or DMs to give Sigil and other bots the `media_library_search` tool there. The catalog is cached for 30 minutes.
 
 ---
 
