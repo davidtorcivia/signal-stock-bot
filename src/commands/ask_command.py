@@ -553,7 +553,7 @@ class AskCommand(BaseCommand):
             override = getattr(policy, "history_turns_override", None)
             if override is not None:
                 return max(0, int(override))
-        return self.llm.store.get_int("llm_history_turns", 6, min_value=0)
+        return self.llm.store.get_int("llm_history_turns", 12, min_value=0)
 
     def _live_group_ctx(self) -> int:
         return self.llm.store.get_int("group_context_messages", 0, min_value=0)

@@ -73,13 +73,13 @@ class ConversationHistory:
     """
     Rows: (id, context_key, sender_tail, role, content, created_at).
 
-    `turns_per_user` means role-pairs, so 6 → up to 12 rows per context.
+    `turns_per_user` means role-pairs, so 12 → up to 24 rows per context.
     """
 
     def __init__(
         self,
         db_path: str = "data/watchlist.db",
-        turns_per_user: int = 6,
+        turns_per_user: int = 12,
         settings_store=None,
         name_registry=None,
     ):
@@ -534,6 +534,17 @@ class ConversationHistory:
             )
             rows = await cursor.fetchall()
 
+        if bot_id is not None:
+            per_role = max(0, int(effective_turns))
+            # Take the first N from the DESC query for each role, then replay
+            # their union chronologically.
+            selected_user = [row[0] for row in rows if row[1] == "user"][:per_role]
+            selected_assistant = [
+                row[0] for row in rows if row[1] == "assistant"
+            ][:per_role]
+            selected = set(selected_user + selected_assistant)
+            rows = [row for row in rows if row[0] in selected]
+
         turns: list[dict] = []
         for (
             row_id, role, content, sender_tail, user_hash, created_at,
@@ -668,17 +679,6 @@ class ConversationHistory:
                 tuple(params),
             )
             rows = await cursor.fetchall()
-
-        if bot_id is not None and effective_turns > 0:
-            per_role = max(0, int(effective_turns))
-            # Take the first N from the DESC query for each role, then replay
-            # their union chronologically.
-            selected_user = [row[0] for row in rows if row[1] == "user"][:per_role]
-            selected_assistant = [
-                row[0] for row in rows if row[1] == "assistant"
-            ][:per_role]
-            selected = set(selected_user + selected_assistant)
-            rows = [row for row in rows if row[0] in selected]
 
         now = time.time()
         ranked: list[tuple[float, tuple]] = []

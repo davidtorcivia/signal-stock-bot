@@ -257,3 +257,32 @@ async def test_summarizer_persists_only_valid_cited_json(tmp_path):
     assert stored is not None
     parsed = parse_structured_summary(stored["summary"], allow_legacy=False)
     assert parsed["facts"][0]["source_turn_ids"] == ["h1"]
+
+
+@pytest.mark.asyncio
+async def test_load_trims_to_the_turn_limit_when_scoped_to_a_bot(tmp_path):
+    history = ConversationHistory(db_path=str(tmp_path / "history.db"))
+    for index in range(30):
+        await history.append("group:x", "user", f"q{index}", bot_id=1)
+        await history.append("group:x", "assistant", f"a{index}", bot_id=1)
+        # A busier co-bot must not push this bot's own replies out.
+        await history.append("group:x", "assistant", f"other {index}", bot_id=2)
+
+    turns = await history.load("group:x", turns_per_user=6, bot_id=1)
+    assert [t["content"] for t in turns] == [
+        text for i in range(24, 30) for text in (f"q{i}", f"a{i}")
+    ]
+    assert await history.load("group:x", turns_per_user=0, bot_id=1) == []
+
+
+@pytest.mark.asyncio
+async def test_retrieval_works_when_scoped_to_a_bot(tmp_path):
+    history = ConversationHistory(db_path=str(tmp_path / "history.db"))
+    await history.append("group:x", "user", "the cobalt project", bot_id=1)
+    await history.append("group:x", "assistant", "cobalt ships Friday", bot_id=1)
+    await history.append("group:x", "assistant", "cobalt is a colour", bot_id=2)
+
+    found = await history.retrieve_relevant("group:x", "cobalt?", bot_id=1)
+    assert {t["content"] for t in found} == {
+        "the cobalt project", "cobalt ships Friday",
+    }

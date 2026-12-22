@@ -69,7 +69,7 @@
         <h2>Conversation</h2>
         <p class="section-desc">How much history the writer sees and how long it is kept.</p>
         <div class="fields">
-            {{ field("llm_history_turns", "Turns kept per user", values.llm_history_turns, type="number", placeholder="6", attrs='min="0"') }}
+            {{ field("llm_history_turns", "Turns kept per user", values.llm_history_turns, type="number", placeholder="12", attrs='min="0"') }}
             {{ field("group_context_messages", "Group messages as context", values.group_context_messages, type="number", placeholder="0", attrs='min="0"',
                      hint="0 disables (and stops recording group messages).") }}
             {{ field("llm_retention_days", "Retention (days)", values.llm_retention_days, type="number", placeholder="7", attrs='min="1"',

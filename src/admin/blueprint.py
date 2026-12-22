@@ -535,7 +535,7 @@ LLM_DEFAULTS = {
     "llm_max_tokens": 1000,
     "llm_extended_max_tokens": 1000,
     "llm_timeout_seconds": 30,
-    "llm_history_turns": 6,
+    "llm_history_turns": 12,
     "llm_retention_days": 7,
     "llm_max_tool_rounds": 25,
     "group_context_messages": 0,
@@ -1936,7 +1936,7 @@ def _register_context_routes(
                 "exists": False, "size_bytes": 0, "line_count": 0, "backups": [],
             }
         global_history_turns = (
-            settings_store.get_int("llm_history_turns", 6, min_value=0)
+            settings_store.get_int("llm_history_turns", 12, min_value=0)
             if settings_store is not None else 6
         )
 
