@@ -11,6 +11,7 @@ import logging
 import os.path
 import re
 import socket
+import sqlite3
 import time
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
@@ -237,7 +238,6 @@ _DB_TABLES_FOR_DASH = (
 def _collect_db_stats(db_path: str) -> dict:
     """Synchronous SQLite probe for the dashboard. Light queries only."""
     import os
-    import sqlite3
 
     out = {"path": db_path, "size_bytes": 0, "size_human": "0 B", "counts": {}}
     try:
@@ -920,15 +920,13 @@ def _form_to_bot(form, *, existing: Optional[Bot]) -> Bot:
     )
 
 
-def _apply_bot_llm_form(
-    store: SettingsStore, bot_id: int, form
-) -> None:
-    """Persist per-bot, per-role overrides. Each input is named
-    `<role>__<key>` to avoid colliding with the identity fields. Empty
-    values DELETE the corresponding bot-scoped row so the resolver
-    falls back to the global setting on next read."""
-    import json as _json
-
+def _parse_bot_llm_form(form) -> dict[tuple[str, str], object]:
+    """Read per-bot, per-role overrides as {(role, key): value}. Each input
+    is named `<role>__<key>` to avoid colliding with the identity fields.
+    None means "delete the bot-scoped row" so the resolver falls back to the
+    global setting. Raises ValueError without writing anything, so callers
+    run it before they save the bot itself."""
+    updates: dict[tuple[str, str], object] = {}
     for role, fields in _BOT_LLM_FIELDS.items():
         for key, kind in fields:
             field = f"{role}__{key}"
@@ -940,18 +938,18 @@ def _apply_bot_llm_form(
                 # uses the explicit "clear" button which posts
                 # `<role>__<key>__clear=1`.
                 if form.get(f"{field}__clear", "").strip() in ("1", "true", "yes", "on"):
-                    store.delete_bot(bot_id, role, key)
+                    updates[role, key] = None
                 elif raw:
-                    store.set_bot(bot_id, role, key, raw)
+                    updates[role, key] = raw
                 continue
             if not raw:
                 # Blank string for any non-secret field clears the
                 # bot-scoped row → fall back to global on next read.
-                store.delete_bot(bot_id, role, key)
+                updates[role, key] = None
                 continue
             if kind == "int":
                 try:
-                    store.set_bot(bot_id, role, key, int(raw))
+                    updates[role, key] = int(raw)
                 except ValueError:
                     raise ValueError(
                         f"{field} must be an integer (got {raw!r})"
@@ -959,7 +957,7 @@ def _apply_bot_llm_form(
                 continue
             if kind == "float":
                 try:
-                    store.set_bot(bot_id, role, key, float(raw))
+                    updates[role, key] = float(raw)
                 except ValueError:
                     raise ValueError(
                         f"{field} must be a number (got {raw!r})"
@@ -967,8 +965,8 @@ def _apply_bot_llm_form(
                 continue
             if kind == "json":
                 try:
-                    parsed = _json.loads(raw)
-                except _json.JSONDecodeError as e:
+                    parsed = json.loads(raw)
+                except json.JSONDecodeError as e:
                     raise ValueError(
                         f"{field} is not valid JSON: {e.msg}"
                     ) from None
@@ -976,13 +974,38 @@ def _apply_bot_llm_form(
                     raise ValueError(
                         f"{field} must be a JSON object"
                     )
-                store.set_bot(bot_id, role, key, raw)
+                updates[role, key] = raw
                 continue
             if key == "base_url":
                 # Same SSRF guard as the global llm_base_url /
                 # deep_think_base_url settings.
                 _validate_outbound_base_url(field, raw)
-            store.set_bot(bot_id, role, key, raw)
+            updates[role, key] = raw
+    return updates
+
+
+def _save_bot_llm(
+    store: SettingsStore, bot_id: int, updates: dict[tuple[str, str], object]
+) -> None:
+    for (role, key), value in updates.items():
+        if value is None:
+            store.delete_bot(bot_id, role, key)
+        else:
+            store.set_bot(bot_id, role, key, value)
+
+
+def _show_submitted_bot(values: dict, bot_settings: dict, form) -> None:
+    """`_show_submitted` for the bot form, whose unticked checkboxes are
+    absent from the submission."""
+    for key, current in values.items():
+        if isinstance(current, bool):
+            values[key] = form.get(key, "").lower() in ("1", "true", "yes", "on")
+        else:
+            values[key] = form.get(key, current)
+    for role, fields in _BOT_LLM_FIELDS.items():
+        for key, kind in fields:
+            if kind != "secret":
+                bot_settings["fields"][role][key] = form.get(f"{role}__{key}", "")
 
 
 def _bot_llm_values(
@@ -1100,13 +1123,16 @@ def _register_bots_routes(
             else:
                 try:
                     new_bot = _form_to_bot(request.form, existing=None)
+                    llm_updates = _parse_bot_llm_form(request.form)
                     new_id = _run_on_loop(loop, registry.upsert(new_bot))
-                    _apply_bot_llm_form(settings_store, new_id, request.form)
+                    _save_bot_llm(settings_store, new_id, llm_updates)
                     _refresh_pool()
                     return redirect(url_for("admin.bots_edit", bot_id=new_id))
                 except ValueError as e:
-                    error = str(e)
-            defaults = {k: request.form.get(k, defaults[k]) for k in defaults}
+                    error = f"{e}. {_NOTHING_SAVED}"
+                except sqlite3.IntegrityError:
+                    error = f"A bot with this slug already exists. {_NOTHING_SAVED}"
+            _show_submitted_bot(defaults, bot_settings, request.form)
         return render_template(
             "bots_form.html",
             is_new=True,
@@ -1133,12 +1159,15 @@ def _register_bots_routes(
             else:
                 try:
                     updated = _form_to_bot(request.form, existing=bot)
+                    llm_updates = _parse_bot_llm_form(request.form)
                     _run_on_loop(loop, registry.upsert(updated))
-                    _apply_bot_llm_form(settings_store, bot_id, request.form)
+                    _save_bot_llm(settings_store, bot_id, llm_updates)
                     _refresh_pool()
                     return redirect(url_for("admin.bots_edit", bot_id=bot_id))
                 except ValueError as e:
-                    error = str(e)
+                    error = f"{e}. {_NOTHING_SAVED}"
+                except sqlite3.IntegrityError:
+                    error = f"A bot with this slug already exists. {_NOTHING_SAVED}"
 
         bot_settings = _bot_llm_values(settings_store, bot_id=bot_id)
         values = {
@@ -1159,6 +1188,8 @@ def _register_bots_routes(
             "deep_think_enabled": bot.deep_think_enabled,
             "routing_blurb": bot.routing_blurb or "",
         }
+        if error:
+            _show_submitted_bot(values, bot_settings, request.form)
         return render_template(
             "bots_form.html",
             is_new=False,

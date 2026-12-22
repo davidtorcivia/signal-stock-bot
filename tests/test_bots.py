@@ -638,6 +638,90 @@ def _auth_client(app):
     return c
 
 
+def _page_form(client, path):
+    page = client.get(path)
+    assert page.status_code == 200
+    return _parse_form(page)
+
+
+def _parse_form(resp):
+    from werkzeug.datastructures import MultiDict
+    from tests.test_admin_forms import _FormFields
+
+    form = _FormFields()
+    form.feed(resp.get_data(as_text=True))
+    return MultiDict(form.pairs)
+
+
+def test_bot_form_error_saves_nothing_and_keeps_what_was_typed(admin_app, registry, store):
+    app, _ = admin_app
+    c = _auth_client(app)
+    sigil = registry.get_by_slug_sync(SIGIL_SLUG)
+    path = f"/admin/bots/{sigil.id}"
+    data = _page_form(c, path)
+    data["persona"] = "A new persona"
+    data["writer__model"] = "new-model"
+    data["writer__api_key"] = "sk-typed"
+    data["writer__extra_body"] = '{"a": 1,}'
+    data["vision_enabled"] = "1"
+    del data["deep_think_enabled"]
+    resp = c.post(path, data=data)
+    assert "not valid JSON" in resp.get_data(as_text=True)
+    assert "sk-typed" not in resp.get_data(as_text=True)
+    assert not registry.get_by_slug_sync(SIGIL_SLUG).persona
+    assert store.list_bot(sigil.id) == {}
+
+    # Fixing just the bad field saves everything that was typed.
+    retry = _parse_form(resp)
+    retry["writer__extra_body"] = '{"a": 1}'
+    assert c.post(path, data=retry).status_code == 302
+    saved = registry.get_by_slug_sync(SIGIL_SLUG)
+    assert saved.persona == "A new persona"
+    assert saved.vision_enabled and not saved.deep_think_enabled
+    assert store.get_bot(sigil.id, "writer", "model") == "new-model"
+
+
+def test_bot_form_round_trips(admin_app, registry, store):
+    app, _ = admin_app
+    c = _auth_client(app)
+    before = registry.get_by_slug_sync(SIGIL_SLUG)
+    store.set_bot(before.id, "writer", "api_key", "sk-bot")
+    store.set_bot(before.id, "writer", "temperature", 0.5)
+    path = f"/admin/bots/{before.id}"
+    assert c.post(path, data=_page_form(c, path)).status_code == 302
+    after = registry.get_by_slug_sync(SIGIL_SLUG)
+    after.updated_at = before.updated_at
+    assert after == before
+    assert store.list_bot(before.id) == {"writer": {"api_key": "sk-bot", "temperature": 0.5}}
+    # Clearing a key and a field still removes the overrides.
+    data = _page_form(c, path)
+    data["writer__temperature"] = ""
+    data["writer__api_key__clear"] = "1"
+    c.post(path, data=data)
+    assert store.list_bot(before.id).get("writer", {}) == {}
+
+
+def test_new_bot_error_creates_nothing_and_the_retry_works(admin_app, registry):
+    app, _ = admin_app
+    c = _auth_client(app)
+    data = _page_form(c, "/admin/bots/new")
+    data["slug"] = "artaud"
+    data["display_name"] = "Artaud"
+    data["writer__max_tokens"] = "lots"
+    del data["enabled"]
+    resp = c.post("/admin/bots/new", data=data)
+    assert "must be an integer" in resp.get_data(as_text=True)
+    assert registry.get_by_slug_sync("artaud") is None
+    retry = _parse_form(resp)
+    assert "enabled" not in retry
+    retry["writer__max_tokens"] = "500"
+    assert c.post("/admin/bots/new", data=retry).status_code == 302
+
+    resp = c.post("/admin/bots/new", data=retry)
+    assert resp.status_code == 200
+    assert "already exists" in resp.get_data(as_text=True)
+
+
 def test_test_connection_rejects_bad_role(admin_app, registry):
     app, _ = admin_app
     sigil = registry.get_by_slug_sync(SIGIL_SLUG)
