@@ -503,7 +503,7 @@ Configure once at `/admin/llm`. All values apply live — no restart.
 | Conversation turns kept per user | Rolling window depth for `!ask` history |
 | Retention days | Auto-purge for both conversation history and group message logs |
 | Max tool-call rounds | Hard ceiling on chained tool calls per `!ask` (default 25). On cap-hit, the bot returns an honest "task incomplete" error with the tool sequence — never fabricates a summary from partial work |
-| Group chat context messages | When `!ask` runs in a group, add up to this many ambient messages newer than the bot's latest persisted turn. `0` disables both context injection and group-message recording |
+| Group chat context messages | When `!ask` runs in a group, add up to this many ambient messages newer than the question the bot last answered. `0` disables both context injection and group-message recording |
 | Augment these commands | Comma-separated list (e.g. `ta, tldr, earnings, news, economy, rating`). When a listed command succeeds, the LLM appends a brief plain-language interpretation. Respects per-context policy |
 | Augmentation prompt | Instruction template for augmentation calls |
 | Ask command alias | Adds an extra alias for `!ask` (the canonical name always works too) |
@@ -520,7 +520,7 @@ Deep-think gets its own block with separate base URL / API key / model / tempera
 - The configured (or per-context) system prompt + persona
 - **Always** the current UTC + ET time with weekday — so the model never has to guess "now"
 - Per-context conversation history. In groups, user turns prefix `[Name, time ago]` (or `[...4137, time ago]` for unregistered users) and the bot's own past replies prefix `[to Name, time ago]` so question/answer pairing across speakers is unambiguous
-- Optional `<group_context>` block — the ambient-message delta since this bot's newest persisted turn, capped by the configured window. Older room chatter does not repeat on every request
+- Optional `<group_context>` block — the ambient-message delta since the question this bot last answered, capped by the configured window. Older room chatter does not repeat on every request
 - All bot commands the context allows, as `bot__<name>` tools
 - A fixed MCP broker pair: `mcp__discover` searches the allowed catalog and returns a small set of detailed schemas; `mcp__invoke` runs one exact discovered tool
 - Tweet URLs in the user's question are auto-expanded to `[@handle] tweet text` before sending

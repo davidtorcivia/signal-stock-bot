@@ -959,6 +959,7 @@ class CommandDispatcher:
         policy=None,
         reason: str = "",
         bot_override=None,
+        target_timestamp: Optional[int] = None,
         inbound_images: Optional[list[dict]] = None,
         inbound_audio: Optional[list[dict]] = None,
     ) -> None:
@@ -1028,6 +1029,7 @@ class CommandDispatcher:
             args=[message] if message else [""],
             policy=policy,
             bot=_resolve_responder(),
+            message_timestamp=target_timestamp,
             implicit_reason=reason or "(reactor flagged this as worth a reply)",
             # Media the reactor carried over from the inbound message.
             # `message` here is the descriptor text ("[voice note, 0:23]"),

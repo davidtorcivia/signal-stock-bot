@@ -1082,3 +1082,77 @@ async def test_spontaneous_and_scheduled_asks_can_stay_silent(
     ask = AskCommand(llm, _NoopHistory(), portfolio_executor=_FakeExecutor())
 
     assert not (await ask.execute(_ask_ctx("check in", **extra))).success
+
+
+# ---------- messages posted while the bot was busy ----------------------------
+
+ALICE, BOB = "+15551234123", "+15550000002"
+
+
+@pytest.fixture
+def busy_room(tmp_path):
+    """An AskCommand over real stores, with group context switched on."""
+    class _Store(_PromptStore):
+        def get_int(self, key, default, *, min_value=None):
+            return 20 if key == "group_context_messages" else default
+
+    llm = _CapturingLLM()
+    llm.store = _Store()
+    log = GroupMessageLog(db_path=str(tmp_path / "group.db"))
+    history = ConversationHistory(db_path=str(tmp_path / "history.db"))
+    return AskCommand(llm, history, group_log=log), llm, log
+
+
+@pytest.mark.asyncio
+async def test_messages_posted_while_answering_are_seen_next_time(busy_room):
+    ask, llm, log = busy_room
+    capture = llm.chat_messages
+
+    async def slow_answer(messages, **kwargs):
+        if len(llm.calls) == 0:
+            await log.append("group-1", BOB, "I just sold my NVDA", message_ts=102)
+        return await capture(messages, **kwargs)
+
+    llm.chat_messages = slow_answer
+    await log.append("group-1", BOB, "old chatter", message_ts=100)
+    await log.append("group-1", ALICE, "price of AAPL?", message_ts=101)
+    await ask.execute(_ask_ctx("price of AAPL?", message_timestamp=101))
+    await log.append("group-1", ALICE, "what did he say?", message_ts=103)
+    await ask.execute(_ask_ctx("what did he say?", message_timestamp=103))
+
+    tail = llm.calls[1][-1]["content"]
+    assert "I just sold my NVDA" in tail
+    assert "old chatter" not in tail
+    assert tail.count("what did he say?") == 1
+
+
+@pytest.mark.asyncio
+async def test_message_posted_after_the_question_is_seen_but_not_followed(busy_room):
+    ask, llm, log = busy_room
+    await log.append("group-1", BOB, "earnings week", message_ts=100)
+    await log.append("group-1", ALICE, "when does NVDA report?", message_ts=101)
+    await log.append("group-1", BOB, "november 19", message_ts=102)
+
+    await ask.execute(_ask_ctx("when does NVDA report?", message_timestamp=101))
+
+    tail = llm.calls[0][-1]["content"]
+    assert "november 19" in tail
+    assert tail.count("when does NVDA report?") == 1
+    earlier = re.search(r"\[turn (g\d+);[^\]]*\] earnings week", tail).group(1)
+    assert f'follows="{earlier}"' in tail
+
+
+@pytest.mark.asyncio
+async def test_second_bot_sees_chatter_and_the_first_bots_answer(busy_room):
+    ask, llm, log = busy_room
+    await log.append("group-1", BOB, "tariffs are back", message_ts=100)
+    await log.append("group-1", ALICE, "@Sigil @Artaud thoughts?", message_ts=101)
+    await ask.execute(_ask_ctx("thoughts?", message_timestamp=101))
+    await ask.execute(_ask_ctx(
+        "thoughts?", message_timestamp=101, persist_user_turn=False,
+        bot=Bot(id=2, slug="artaud", display_name="Artaud"),
+    ))
+
+    tail = llm.calls[1][-1]["content"]
+    assert "tariffs are back" in tail
+    assert "] done" in tail  # Sigil's reply

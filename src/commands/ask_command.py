@@ -47,7 +47,7 @@ from .portfolio_command import (
 )
 from ..charts.portfolio import render_portfolio_image
 from ..database import hash_phone
-from ..group_log import BOT_SENDER
+from ..group_log import BOT_SENDER, recent_around
 from ..paper_portfolio import (
     SOURCE_CRON,
     SOURCE_REACTIVE,
@@ -636,11 +636,16 @@ class AskCommand(BaseCommand):
             if ctx.policy is not None else None
         )
         # ponytail: single-row 10-min lookback; widen if follow-ups skip a message
-        rows = await self.group_log.recent(
-            ctx.group_id, limit=3, exclude_last=1, floor_at=floor_at,
+        rows = await recent_around(
+            self.group_log, ctx.group_id, 3,
+            getattr(ctx, "message_timestamp", None), floor_at,
         )
         for row in reversed(rows):
-            if row.get("bot_id") is not None or row.get("sender") == BOT_SENDER:
+            if (
+                row.get("newer")
+                or row.get("bot_id") is not None
+                or row.get("sender") == BOT_SENDER
+            ):
                 continue
             if time.time() - (row.get("created_at") or 0) > 600:
                 return ""
@@ -745,27 +750,45 @@ class AskCommand(BaseCommand):
             getattr(ctx.policy, "purge_floor_at", None)
             if ctx.policy is not None else None
         )
-        msgs = await self.group_log.recent(
-            ctx.group_id, limit=limit, exclude_last=1,
-            floor_at=floor_at,
+        msgs = await recent_around(
+            self.group_log, ctx.group_id, limit, ctx.message_timestamp, floor_at,
         )
         if not msgs:
             return "", []
 
         # Ambient context is a delta, not a rolling replay. Once this bot has
-        # persisted a newer conversation turn, older room chatter has already
+        # answered, chatter older than the question it answered has already
         # served its purpose and repeating it on every request both wastes
-        # tokens and re-anchors the model on a stale aside. This timestamp
-        # cursor is per-bot because `prior` is already bot-scoped.
-        history_cutoff = max(
-            (
-                float(turn.get("_created_at"))
-                for turn in (prior or [])
-                if turn.get("_created_at") is not None
-            ),
-            default=None,
+        # tokens and re-anchors the model on a stale aside. The cursor sits at
+        # that question, not at the reply: a reply is stamped when it is
+        # finished, and lines posted while it was being written were never
+        # seen. It is per-bot because `prior` is already bot-scoped.
+        last_reply = next(
+            (t for t in reversed(prior or []) if t.get("role") == "assistant"),
+            None,
         )
-        if history_cutoff is not None:
+        answered_ts = next(
+            (
+                t.get("_source_message_ts") for t in (prior or [])
+                if last_reply is not None
+                and t.get("_turn_id") == last_reply.get("_parent_turn_ref")
+            ),
+            None,
+        )
+        answered_at = next(
+            (
+                i for i, msg in enumerate(msgs)
+                if answered_ts is not None
+                and msg.get("message_ts") == answered_ts
+            ),
+            None,
+        )
+        # Rows from before source timestamps were stored, or a question that
+        # has scrolled out of the window: fall back to the write time.
+        history_cutoff = last_reply.get("_created_at") if last_reply else None
+        if answered_at is not None:
+            msgs = msgs[answered_at + 1:]
+        elif history_cutoff is not None:
             msgs = [
                 msg for msg in msgs
                 if float(msg.get("created_at") or 0) > history_cutoff
@@ -900,6 +923,7 @@ class AskCommand(BaseCommand):
                 ),
                 "sender": m.get("sender"),
                 "bot_id": m.get("bot_id"),
+                "newer": m.get("newer", False),
             })
         if not lines:
             return "", []
@@ -2925,8 +2949,10 @@ class AskCommand(BaseCommand):
             visible_turns = history_turns + group_turns
             reply_turn_id = self._find_reply_turn(ctx, visible_turns)
             latest_turn_id = None
+            # A line posted after the question is not what it follows.
             dated_turns = [
-                t for t in visible_turns if t.get("created_at") is not None
+                t for t in visible_turns
+                if t.get("created_at") is not None and not t.get("newer")
             ]
             if dated_turns:
                 latest_turn_id = max(

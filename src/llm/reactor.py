@@ -37,7 +37,7 @@ from ..bots.settings import (
 )
 from ..cache import get_metrics
 from ..enrichment.links import URL_RE
-from ..group_log import BOT_SENDER
+from ..group_log import BOT_SENDER, recent_around
 
 
 # How many recent reactions to retain per group for the writing LLM to
@@ -827,14 +827,15 @@ class EmojiReactor:
         ctx_count: int,
         bot_floor_at: Optional[float] = None,
         has_audio: bool = False,
+        target_timestamp: Optional[int] = None,
     ) -> str:
         sender_label = self._sender_label(sender)
         ctx_lines: list[str] = []
         if self.group_log is not None and ctx_count > 0:
             try:
-                msgs = await self.group_log.recent(
-                    group_id, limit=ctx_count, exclude_last=1,
-                    floor_at=bot_floor_at,
+                msgs = await recent_around(
+                    self.group_log, group_id, ctx_count, target_timestamp,
+                    bot_floor_at,
                 )
                 for m in msgs:
                     label = self._sender_label(m["sender"], m.get("bot_id"))
@@ -1090,6 +1091,7 @@ class EmojiReactor:
                 sender, text, group_id, cfg["context_messages"],
                 bot_floor_at=bot_floor_at,
                 has_audio=bool(inbound_audio),
+                target_timestamp=target_timestamp,
             )
 
             messages = [
@@ -1364,6 +1366,7 @@ class EmojiReactor:
                             policy=policy,
                             reason=respond_reason,
                             bot_override=responder_bot,
+                            target_timestamp=target_timestamp,
                             inbound_images=inbound_images,
                             inbound_audio=inbound_audio,
                         )

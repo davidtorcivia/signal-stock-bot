@@ -317,3 +317,31 @@ class GroupMessageLog:
                 m for m in result if (m["created_at"] or 0) >= floor_at
             ]
         return result
+
+
+async def recent_around(
+    log,
+    group_id: str,
+    limit: int,
+    message_ts: Optional[int],
+    floor_at: Optional[float] = None,
+) -> list[dict]:
+    """Up to `limit` recent rows, leaving out the message being handled.
+
+    That message is not always the newest row: people keep typing while the
+    bot works. Rows posted after it carry `newer=True`. Without a timestamp
+    the newest row is assumed to be the message.
+    """
+    if message_ts is None:
+        return await log.recent(
+            group_id, limit=limit, exclude_last=1, floor_at=floor_at,
+        )
+    rows = await log.recent(group_id, limit=limit + 1, floor_at=floor_at)
+    out: list[dict] = []
+    seen = False
+    for row in rows:
+        if row.get("message_ts") == message_ts:
+            seen = True
+        else:
+            out.append({**row, "newer": seen})
+    return out[-limit:]
