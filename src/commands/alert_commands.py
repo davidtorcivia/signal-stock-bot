@@ -6,7 +6,7 @@ Provides: !alert
 
 from .base import BaseCommand, CommandContext, CommandResult
 from ..database import AlertsDB, hash_phone
-from ..providers import ProviderManager
+from ..providers import ProviderManager, SymbolNotFoundError
 
 
 class AlertCommand(BaseCommand):
@@ -123,6 +123,11 @@ class AlertCommand(BaseCommand):
         try:
             quote = await self.providers.get_quote(symbol)
             current_price = quote.price
+        except SymbolNotFoundError:
+            return CommandResult.error(
+                f"I can't get a price for {symbol}, so no alert was set. "
+                "Check the ticker and try again."
+            )
         except Exception:
             current_price = None
         
