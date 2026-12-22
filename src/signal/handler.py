@@ -55,6 +55,10 @@ _DEFAULT_ATTACHMENTS_DIR = "/app/data/signal-cli/attachments"
 # silent coroutine sleep; user-visible latency is unaffected.
 POOL_TAKEOVER_DELAY_SEC = 2.5
 
+# signal-cli can take over a minute on a big attachment or a large group, and
+# usually still delivers.
+SEND_TIMEOUT = aiohttp.ClientTimeout(total=120, sock_connect=10)
+
 
 def sender_id(envelope: dict) -> str:
     """Canonical sender identity for an envelope.
@@ -398,7 +402,7 @@ class SignalHandler:
         url = f"{self.config.api_url}/v2/send"
 
         try:
-            async with session.post(url, json=payload) as resp:
+            async with session.post(url, json=payload, timeout=SEND_TIMEOUT) as resp:
                 if resp.status not in (200, 201):
                     error = await resp.text()
                     # Log payload for debugging (truncate attachments)
@@ -421,6 +425,18 @@ class SignalHandler:
                 tail = recipient[-4:] if recipient and len(recipient) >= 4 else (group_id or "?")
                 logger.debug(f"Message sent successfully to {tail}")
 
+        except aiohttp.ServerTimeoutError as e:
+            # Never connected, so definitely not sent.
+            logger.error(f"Failed to send response: {e}")
+            raise
+        except asyncio.TimeoutError:
+            # signal-api has the message and may well deliver it. Raising
+            # would make callers send it again: a duplicate DM, an alert
+            # repeated every minute.
+            logger.warning(
+                f"No answer from signal-api within {SEND_TIMEOUT.total:.0f}s; "
+                "message may or may not have been delivered, not retrying"
+            )
         except Exception as e:
             logger.error(f"Failed to send response: {e}")
             raise
@@ -1551,7 +1567,7 @@ class SignalHandler:
                 if group_id:
                     try:
                         logger.info(f"Attempting fallback DM to {sender[-4:]}")
-                        await self.send_message(
+                        await response_handler.send_message(
                             recipient=sender,
                             message=f"{result.text}\n\n(Replied privately due to group send error)",
                             group_id=None,
