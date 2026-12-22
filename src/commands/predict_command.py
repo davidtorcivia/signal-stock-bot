@@ -754,7 +754,8 @@ class ResolveCommand(BaseCommand):
     ):
         self.store = store
         self.name_registry = name_registry
-        self.admin_numbers = list(admin_numbers or [])
+        # Not a copy: SignalHandler adds admins' UUIDs to the shared list.
+        self.admin_numbers = admin_numbers or []
 
     def _is_admin(self, sender: str) -> bool:
         return bool(sender) and sender in self.admin_numbers

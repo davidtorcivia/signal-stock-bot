@@ -18,6 +18,7 @@ from src.bots.registry import BotRegistry
 from src.commands.base import BaseCommand, CommandResult
 from src.commands.dispatcher import CommandDispatcher
 from src.server import create_app
+from src.signal.handler import SignalConfig, SignalHandler
 from src.signal.pool import SignalHandlerPool
 
 SIGIL, ARTAUD = "+15550000001", "+15550000002"
@@ -196,3 +197,35 @@ async def test_webhook_secret_is_accepted_in_header_or_url(bot, secret):
     assert post(query_string={"secret": "wrong"}) == 401
     assert post(query_string={"secret": ""}) == 401
     assert post() == 401
+
+
+async def test_admin_listed_by_phone_is_recognised_by_uuid(tmp_path, monkeypatch):
+    """Signal identifies senders by UUID; ADMIN_NUMBERS holds phone numbers."""
+    from src.config import Config
+    from src.main import create_dispatcher
+
+    monkeypatch.setattr(  # would download the deck into data/
+        "src.commands.tarot_command.ensure_deck_ready_async", lambda: None)
+    config = Config(
+        signal_phone_number=SIGIL, watchlist_db_path=str(tmp_path / "w.db"),
+        admin_numbers=[USER, "+15559990001"],
+    )
+    dispatcher = create_dispatcher(SimpleNamespace(providers=[]), config)
+    handler = SignalHandler(SignalConfig("http://x", SIGIL), dispatcher)
+    commands = [dispatcher.commands[n] for n in ("admin", "metrics", "cache", "resolve")]
+
+    async def hears_from(uuid, number, ts):
+        await handler.handle_webhook({"envelope": {
+            "source": number or uuid, "sourceNumber": number, "sourceUuid": uuid,
+            "timestamp": ts, "dataMessage": {"message": "hi", "timestamp": ts},
+        }})
+        return {c._is_admin(uuid) for c in commands}
+
+    assert await hears_from("stranger", "+15558887777", 1) == {False}
+    assert await hears_from("no-number", None, 2) == {False}
+    assert await hears_from("the-admin", USER, 3) == {True}
+    assert await hears_from("the-admin", USER, 4) == {True}
+    assert {c._is_admin("stranger") for c in commands} == {False}
+    # Entry 0 receives the 2FA code, and nobody is listed twice.
+    assert config.admin_numbers == [USER, "+15559990001", "the-admin"]
+    await handler.close()

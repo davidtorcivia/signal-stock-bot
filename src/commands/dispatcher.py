@@ -157,6 +157,8 @@ class CommandDispatcher:
         # message.
         self.signal_handler: Any = None
         self.signal_pool: Any = None
+        # Late-bound by main.py: the list object the admin commands share.
+        self.admin_numbers: list[str] = []
         self.media_requests: Any = None  # late-bound by main.py when configured
         # (group, timestamp) of messages it took, so a second bot addressed
         # in the same message doesn't answer too.

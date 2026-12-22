@@ -1308,6 +1308,18 @@ class SignalHandler:
             logger.debug(f"Skipping bot-side echo from ...{tail}")
             return
 
+        # Admins are configured by phone number but identified by UUID. The
+        # admin commands all hold this one list, so adding the UUID to its
+        # end (entry 0 receives the 2FA code) is enough for every check.
+        admins = getattr(self.dispatcher, "admin_numbers", None)
+        if (
+            admins and source_uuid
+            and envelope.get("sourceNumber") in admins
+            and source_uuid not in admins
+        ):
+            admins.append(source_uuid)
+            logger.info(f"Recognised admin ...{envelope['sourceNumber'][-4:]} by UUID")
+
         # Idempotency: signal-cli replays buffered messages on websocket
         # reconnect. Without this, a transient disconnect during an
         # `!ask` causes the same prompt to be processed twice — the user

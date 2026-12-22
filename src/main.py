@@ -376,7 +376,7 @@ def create_dispatcher(
         dispatcher.register(cmd)
         help_commands.append(cmd)
 
-    admin_numbers = config.admin_numbers
+    admin_numbers = dispatcher.admin_numbers = config.admin_numbers
     metrics_cmd = MetricsCommand(admin_numbers=admin_numbers)
     cache_cmd = CacheCommand(admin_numbers=admin_numbers)
     admin_cmd = AdminCommand(
