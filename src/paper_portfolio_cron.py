@@ -1,7 +1,8 @@
 """
 Trading cron worker — gives Sigil scheduled decision points to trade.
 
-Three weekday firings in ET:
+Three firings in ET per trading day (none on NYSE holidays, and no close
+firing on a 13:00 early-close day):
   09:45  open    (post-open settle, look at overnight news)
   12:30  midday  (mid-session check-in)
   15:30  close   (final adjustments before bell)
@@ -32,6 +33,7 @@ from zoneinfo import ZoneInfo
 from .commands.base import CommandContext
 from .paper_portfolio import parse_portfolio_key
 from .paper_portfolio import PortfolioStore, SOURCE_CRON
+from .paper_portfolio_executor import market_closed_reason
 
 logger = logging.getLogger(__name__)
 
@@ -153,10 +155,6 @@ _HEADERS = {
 }
 
 
-def _is_weekday(now_et: dt.datetime) -> bool:
-    return now_et.weekday() < 5  # Mon..Fri
-
-
 class TradingCronWorker:
     """Long-lived async task that fires trading slots per portfolio."""
 
@@ -218,7 +216,7 @@ class TradingCronWorker:
 
     async def tick(self) -> None:
         now_et = dt.datetime.now(_ET)
-        if not _is_weekday(now_et):
+        if market_closed_reason(now_et) is not None:
             return
 
         # Find slots whose firing window is currently open. The window

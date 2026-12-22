@@ -3,7 +3,8 @@ Paper-portfolio execution layer.
 
 Wraps `PortfolioStore` with a quote-driven fill model:
   - Fetches the live quote from the existing `ProviderManager`.
-  - Rejects trades outside US equity regular hours (9:30-16:00 ET, M-F).
+  - Rejects trades outside US equity regular hours (9:30-16:00 ET, M-F,
+    minus NYSE holidays and early closes).
   - Computes fractional share quantity from a dollar amount when given.
   - Marks open positions to market for status / PnL output.
 
@@ -21,6 +22,7 @@ import time
 from typing import Optional, Union
 from zoneinfo import ZoneInfo
 
+from .contexts.oracles import _market_closes
 from .options_symbols import (
     friendly_name as occ_friendly_name,
     intrinsic_value as occ_intrinsic_value,
@@ -68,22 +70,22 @@ _MARKET_OPEN = dt.time(9, 30)
 _MARKET_CLOSE = dt.time(16, 0)
 
 
+def _session_close(day: dt.date) -> Optional[dt.time]:
+    """Closing time (ET) of `day`'s NYSE session: 16:00 normally, 13:00
+    before some holidays, None on a holiday. A calendar failure means the
+    normal close, so it can't stop trading altogether."""
+    try:
+        close = _market_closes(day.year).get(day)
+    except Exception as e:
+        logger.warning(f"NYSE calendar lookup failed: {e}")
+        return _MARKET_CLOSE
+    return close.astimezone(_ET).time() if close is not None else None
+
+
 def is_market_open(now: Optional[dt.datetime] = None) -> bool:
     """True iff `now` (default: real wall clock) lies within US equity
-    regular hours on a weekday. Federal holidays aren't tracked — the
-    quote provider effectively handles those by returning stale data,
-    but we don't try to be more strict than weekday + clock-hours.
-    """
-    if now is None:
-        now = dt.datetime.now(_ET)
-    elif now.tzinfo is None:
-        now = now.replace(tzinfo=_ET)
-    else:
-        now = now.astimezone(_ET)
-    if now.weekday() >= 5:  # 5 = Saturday, 6 = Sunday
-        return False
-    t = now.time()
-    return _MARKET_OPEN <= t < _MARKET_CLOSE
+    regular hours, holidays and early closes included."""
+    return market_closed_reason(now) is None
 
 
 # Bounds applied to LLM-supplied order inputs at the executor boundary.
@@ -144,11 +146,14 @@ def market_closed_reason(now: Optional[dt.datetime] = None) -> Optional[str]:
         now = now.astimezone(_ET)
     if now.weekday() >= 5:
         return "market closed (weekend)"
+    close = _session_close(now.date())
+    if close is None:
+        return "market closed (holiday)"
     t = now.time()
     if t < _MARKET_OPEN:
         return f"market not open yet (opens 9:30 ET, now {t.strftime('%H:%M')} ET)"
-    if t >= _MARKET_CLOSE:
-        return f"market closed (after 16:00 ET, now {t.strftime('%H:%M')} ET)"
+    if t >= close:
+        return f"market closed (after {close.strftime('%H:%M')} ET, now {t.strftime('%H:%M')} ET)"
     return None
 
 

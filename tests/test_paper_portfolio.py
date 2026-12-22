@@ -15,10 +15,12 @@ import datetime as dt
 import time
 from dataclasses import dataclass
 from datetime import datetime
+from types import SimpleNamespace
 from zoneinfo import ZoneInfo
 
 import pytest
 
+from src.commands.base import CommandResult
 from src.paper_portfolio import PortfolioStore
 from src.paper_portfolio_executor import (
     PaperPortfolioExecutor,
@@ -252,6 +254,28 @@ def test_is_market_open_at_open_boundary():
     assert is_market_open(open_sharp) is True
 
 
+@pytest.mark.parametrize("now, reason", [
+    (datetime(2026, 11, 26, 11, 0, tzinfo=ET), "market closed (holiday)"),
+    (datetime(2026, 12, 25, 9, 45, tzinfo=ET), "market closed (holiday)"),
+    # 13:00 early close on Christmas Eve
+    (datetime(2026, 12, 24, 12, 59, tzinfo=ET), None),
+    (datetime(2026, 12, 24, 13, 0, tzinfo=ET),
+     "market closed (after 13:00 ET, now 13:00 ET)"),
+    (datetime(2026, 12, 23, 15, 30, tzinfo=ET), None),
+])
+def test_market_closed_on_holidays_and_after_early_close(now, reason):
+    assert market_closed_reason(now) == reason
+    assert is_market_open(now) is (reason is None)
+
+
+def test_calendar_failure_falls_back_to_normal_hours(monkeypatch):
+    def broken(year):
+        raise RuntimeError("calendar broke")
+    monkeypatch.setattr("src.paper_portfolio_executor._market_closes", broken)
+    assert is_market_open(datetime(2026, 4, 29, 15, 59, tzinfo=ET)) is True
+    assert is_market_open(datetime(2026, 4, 29, 16, 0, tzinfo=ET)) is False
+
+
 # ---------- executor: integration with mock provider -------------------------
 
 @dataclass
@@ -460,6 +484,63 @@ def test_cron_slot_midday_and_close():
     close = datetime(2026, 4, 29, 15, 30, tzinfo=ET)
     assert worker._slot_in_window(midday) == "midday"
     assert worker._slot_in_window(close) == "close"
+
+
+class _CronAsk:
+    """Stand-in for ask_command: records calls and plays back a script of
+    (portfolio moves made, result or exception) for each."""
+
+    def __init__(self, moves=0, outcome=None):
+        self.moves = moves
+        self.outcome = outcome or CommandResult.ok("done")
+        self.calls = 0
+
+    async def execute(self, ctx):
+        self.calls += 1
+        ctx.portfolio_mutation_count += self.moves
+        if isinstance(self.outcome, Exception):
+            raise self.outcome
+        return self.outcome
+
+
+def _cron_worker(store, ask, signal=None):
+    from src.contexts.policy import PERMISSIVE
+    from src.paper_portfolio_cron import TradingCronWorker
+
+    class _Contexts:
+        async def get_by_key(self, key):
+            return PERMISSIVE
+
+    class _Signal:
+        async def send_message(self, **kwargs):
+            pass
+
+    return TradingCronWorker(
+        store=store, ask_command=ask, signal_handler=signal or _Signal(),
+        context_registry=_Contexts(), bot_phone="+15550000000",
+    )
+
+
+def _set_cron_clock(monkeypatch, now):
+    monkeypatch.setattr(
+        "src.paper_portfolio_cron.dt",
+        SimpleNamespace(datetime=SimpleNamespace(now=lambda tz: now)),
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("now, fires", [
+    (datetime(2026, 12, 25, 9, 45, tzinfo=ET), False),   # Christmas
+    (datetime(2026, 12, 24, 12, 30, tzinfo=ET), True),   # half day, open
+    (datetime(2026, 12, 24, 15, 30, tzinfo=ET), False),  # half day, shut
+    (datetime(2026, 12, 23, 15, 30, tzinfo=ET), True),
+])
+async def test_cron_skips_holidays_and_early_closes(store, monkeypatch, now, fires):
+    await store.ensure_portfolio(CTX)
+    _set_cron_clock(monkeypatch, now)
+    ask = _CronAsk()
+    await _cron_worker(store, ask).tick()
+    assert ask.calls == (1 if fires else 0)
 
 
 @pytest.mark.asyncio
