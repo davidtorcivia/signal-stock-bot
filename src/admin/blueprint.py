@@ -17,7 +17,7 @@ from zoneinfo import ZoneInfo
 from typing import Optional
 from urllib.parse import urlparse
 
-from flask import Blueprint, Flask, Response, abort, flash, jsonify, redirect, render_template, request, session, url_for
+from flask import Blueprint, Flask, Response, abort, current_app, flash, jsonify, redirect, render_template, request, session, url_for
 
 from ..bots import Bot, BotRegistry
 from ..bots.models import (
@@ -40,8 +40,10 @@ from ..llm.mcp_broker import (
 from ..settings_store import ALLOWED_KEYS, LIVE_KEYS, RESTART_KEYS, SettingsStore
 from .auth import (
     SESSION_LIFETIME_SECONDS,
+    AdminSessions,
     admin_required,
     csrf_token,
+    is_logged_in,
     register_auth_routes,
     verify_csrf,
 )
@@ -90,8 +92,10 @@ def create_admin_blueprint(
 
     app.permanent_session_lifetime = timedelta(seconds=SESSION_LIFETIME_SECONDS)
 
+    sessions = app.extensions["admin_sessions"] = AdminSessions()
     register_auth_routes(
         bp,
+        sessions=sessions,
         password_hash=password_hash,
         signal_handler=signal_handler,
         loop=loop,
@@ -184,10 +188,10 @@ def create_admin_blueprint(
             loop=loop,
         )
 
-    # Make csrf_token available to every rendered template in this blueprint.
+    # Make csrf_token and the login state available to every rendered template in this blueprint.
     @bp.context_processor
     def inject_csrf():
-        return {"csrf_token": csrf_token}
+        return {"csrf_token": csrf_token, "logged_in": is_logged_in()}
 
     # Expose the set of registered admin endpoints so base.html's nav can
     # gate links on whether the route actually exists. Without this,
@@ -3268,6 +3272,7 @@ def _register_live_routes(
     def live_stream():
         bus = get_bus()
         q = bus.subscribe()
+        sessions, sid = current_app.extensions["admin_sessions"], session.get("sid")
         # Build a synchronous label resolver that warms the registry once.
         def label(tail: str | None, _phone=None) -> str:
             if name_registry is None or not tail:
@@ -3281,7 +3286,7 @@ def _register_live_routes(
             # Initial comment forces some HTTP/SSE clients to flush headers.
             yield ": connected\n\n"
             try:
-                while True:
+                while sessions.is_active(sid):  # logging out ends the feed
                     try:
                         ev = q.get(timeout=15.0)
                     except Exception:

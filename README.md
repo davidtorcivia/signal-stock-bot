@@ -448,10 +448,11 @@ The hash file is bind-mounted read-only into the container at `/app/admin_passwo
 1. Browse to **http://&lt;host&gt;:5000/admin/login**
 2. Enter the password
 3. The bot DMs a 6-digit code to the **first** number in `ADMIN_NUMBERS` via Signal
-4. Enter the code → session is established (12-hour lifetime)
+4. Enter the code → session is established (12-hour lifetime; restarting the bot logs you out)
 
 Security:
-- bcrypt password (12 rounds), Signal-delivered 2FA code (single-use, 5-min TTL, max 5 attempts), 5 attempts / 15 min per-IP login limit
+- bcrypt password (12 rounds), Signal-delivered 2FA code (single-use, 5-min TTL, max 5 attempts), 5 attempts / 15 min per-IP login limit (a sent code counts as an attempt until one is entered correctly)
+- Codes and sessions are kept in the bot's memory, not in the cookie; logging out ends the session everywhere the cookie was copied
 - CSRF tokens on every form
 - Session cookie is `HttpOnly` + `SameSite=Lax` (set `SESSION_COOKIE_SECURE=true` when behind TLS)
 

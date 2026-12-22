@@ -11,6 +11,7 @@ from werkzeug.datastructures import MultiDict
 
 from src.admin.blueprint import create_admin_blueprint
 from src.settings_store import SettingsStore
+from tests.admin_login import log_in
 
 
 class _FormFields(HTMLParser):
@@ -77,8 +78,7 @@ def admin(tmp_path):
     create_admin_blueprint(app=app, password_hash=b"x", settings_store=store,
                            signal_handler=None, loop=None, admin_phone="+1")
     client = app.test_client()
-    with client.session_transaction() as s:
-        s["authenticated"] = True
+    log_in(client)
     return store, client
 
 

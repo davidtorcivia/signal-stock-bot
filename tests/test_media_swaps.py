@@ -1125,6 +1125,7 @@ def test_admin_media_page_round_trips_without_leaking_keys(tmp_path):
     from werkzeug.datastructures import MultiDict
     from src.admin.blueprint import create_admin_blueprint
     from src.settings_store import SettingsStore
+    from tests.admin_login import log_in
     from tests.test_admin_forms import _FormFields
     import threading
 
@@ -1155,8 +1156,7 @@ def test_admin_media_page_round_trips_without_leaking_keys(tmp_path):
                            loop=loop, admin_phone="+1", context_registry=Contexts(),
                            dispatcher=SimpleNamespace(media_requests=media))
     client = app.test_client()
-    with client.session_transaction() as s:
-        s["authenticated"] = True
+    log_in(client)
     html = client.get("/admin/media").get_data(as_text=True)
     assert "ekey-secret" not in html and "default:dm" not in html
     assert "Heat (new copy)" in html and "root (admin: sees every library)" in html

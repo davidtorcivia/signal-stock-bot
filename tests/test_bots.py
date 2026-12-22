@@ -33,6 +33,7 @@ from src.llm.factory import LLMClientFactory
 from src.llm.client import LLMClient
 from src.settings_store import SettingsStore
 from src.signal.handler import SignalConfig, SignalHandler
+from tests.admin_login import log_in
 
 
 # ──────────────────────────────────────────────────────────────────
@@ -596,8 +597,6 @@ async def test_research_handoff_does_not_mutate_callers_messages():
 def _build_admin_app(tmpdb, store, registry, ctx_reg, factory, loop):
     """Helper: spin up a Flask app with just the bot routes for tests
     that need the actual route handler."""
-    from src.admin import auth as auth_mod
-    auth_mod.admin_required = lambda f: f
     from flask import Flask
     app = Flask(__name__)
     app.secret_key = "test"
@@ -635,9 +634,7 @@ def admin_app(tmpdb, store, registry):
 
 def _auth_client(app):
     c = app.test_client()
-    with c.session_transaction() as sess:
-        sess["authenticated"] = True
-        sess["csrf_token"] = "TOKEN"
+    log_in(c, csrf_token="TOKEN")
     return c
 
 
