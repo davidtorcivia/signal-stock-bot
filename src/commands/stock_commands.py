@@ -177,7 +177,7 @@ class PriceCommand(BaseCommand):
         for s in ctx.args[:10]:  # Limit to 10
             resolved, name = await resolve_symbol(s)
             valid, result = validate_symbol(resolved)
-            if valid:
+            if valid and result not in symbols:
                 symbols.append(result)
                 if name:
                     resolved_names[result] = name
@@ -222,12 +222,7 @@ class PriceCommand(BaseCommand):
                 return CommandResult.ok("\n".join(lines))
                 
         except SymbolNotFoundError:
-            hint = ""
-            sym = symbols[0]
-            # Suggest crypto format if it looks like crypto
-            if sym in ("BTC", "ETH", "SOL", "DOGE", "XRP"):
-                hint = f"\n› Try {sym}-USD for crypto"
-            return CommandResult.error(f"Symbol not found: {sym}{hint}")
+            return CommandResult.error(f"Symbol not found: {symbols[0]}")
         except ProviderError as e:
             return CommandResult.error(f"Data unavailable: {e}")
 

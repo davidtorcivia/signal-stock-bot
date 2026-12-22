@@ -41,6 +41,7 @@ from ..predictions import (
     VALID_VERDICTS,
     VERDICT_EMOJI,
 )
+from ..utils import resolve_offline
 from .base import BaseCommand, CommandContext, CommandResult
 
 logger = logging.getLogger(__name__)
@@ -192,6 +193,16 @@ def _parse_deadline(text: str) -> Optional[float]:
     return parsed.timestamp()
 
 
+def _price_symbol(raw: str) -> str:
+    """The symbol to quote at the deadline: "btc" and "BTC" → BTC-USD.
+
+    Takes the ticker as it was typed, since lower-case "gold" is the metal
+    and upper-case GOLD a stock.
+    """
+    known = resolve_offline(raw)
+    return known[0] if known else raw.upper()
+
+
 def _parse_stock_shape(text: str) -> Optional[dict]:
     m = _STOCK_RE.match(text.strip())
     if not m:
@@ -205,7 +216,7 @@ def _parse_stock_shape(text: str) -> Optional[dict]:
     return {
         "claim": text.strip(),
         "deadline_utc": when_ts,
-        "ticker": m.group("ticker").upper(),
+        "ticker": _price_symbol(m.group("ticker")),
         "threshold": float(m.group("thresh")),
         "direction": direction,
     }
@@ -320,7 +331,7 @@ async def _llm_extract(llm_client, raw: str) -> Optional[dict]:
         and isinstance(direction, str)
         and direction.lower() in ("above", "below")
     ):
-        out["ticker"] = ticker.upper()
+        out["ticker"] = _price_symbol(ticker.strip())
         out["threshold"] = float(threshold)
         out["direction"] = direction.lower()
     return out

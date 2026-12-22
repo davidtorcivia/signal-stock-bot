@@ -50,6 +50,38 @@ async def test_extract_prediction_stock_shape_parses_without_llm():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("typed, symbol", [
+    ("BTC", "BTC-USD"), ("$btc", "BTC-USD"), ("VIX", "^VIX"),
+    ("gold", "GC=F"), ("GOLD", "GOLD"), ("Apple", "AAPL"), ("pltr", "PLTR"),
+])
+async def test_extract_prediction_stores_the_symbol_it_will_be_judged_on(typed, symbol):
+    parsed, err = await extract_prediction(
+        f"{typed} above 50 by 2099-12-31", llm_client=None,
+    )
+    assert err is None
+    assert parsed["ticker"] == symbol
+
+
+@pytest.mark.asyncio
+async def test_extract_prediction_resolves_the_ticker_the_model_returns():
+    class _LLM:
+        def status(self):
+            return {"ready": True}
+
+        async def chat_messages(self, **kwargs):
+            return {"content": (
+                '{"claim": "bitcoin tops 100k", "deadline": "2099-12-31T21:00:00Z",'
+                ' "ticker": "BTC", "threshold": 100000, "direction": "above"}'
+            )}
+
+    parsed, err = await extract_prediction(
+        "bitcoin tops 100k by 2099-12-31", llm_client=_LLM(),
+    )
+    assert err is None
+    assert parsed["ticker"] == "BTC-USD"
+
+
+@pytest.mark.asyncio
 async def test_extract_prediction_empty_input_errors():
     parsed, err = await extract_prediction("", llm_client=None)
     assert parsed is None

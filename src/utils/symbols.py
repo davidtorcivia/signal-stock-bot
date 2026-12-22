@@ -197,6 +197,23 @@ SYMBOL_ALIASES = {
 }
 
 
+# Applied even to upper-case input, which is otherwise taken as a literal
+# ticker: BTC and ETH in capitals are small trust ETFs on Yahoo, and the index
+# names don't quote at all without their prefix. Kept short on purpose, because
+# GOLD, LINK, DOT and CORN are real tickers someone may mean.
+_NEVER_LITERAL = {
+    "BTC": "BTC-USD",
+    "ETH": "ETH-USD",
+    "SOL": "SOL-USD",
+    "XRP": "XRP-USD",
+    "DOGE": "DOGE-USD",
+    "VIX": "^VIX",
+    "SPX": "^GSPC",
+    "NDX": "^NDX",
+    "DXY": "DX-Y.NYB",
+}
+
+
 def resolve_alias(query: str) -> Optional[str]:
     """
     Check if query matches a known alias.
@@ -206,6 +223,29 @@ def resolve_alias(query: str) -> Optional[str]:
     """
     query_lower = query.lower().strip()
     return SYMBOL_ALIASES.get(query_lower)
+
+
+def resolve_offline(query: str) -> Optional[Tuple[str, Optional[str]]]:
+    """
+    Resolve without the network: literal upper-case tickers and known names.
+
+    Returns:
+        (symbol, resolved_name) as resolve_symbol does, or None if only a
+        search could tell.
+    """
+    index_or_coin = _NEVER_LITERAL.get(query.strip().upper())
+    if index_or_coin:
+        return (index_or_coin, query.upper())
+
+    # Already looks like a valid symbol (uppercase, short)
+    if query.isupper() and len(query) <= 6 and query.isalpha():
+        return (query, None)
+
+    alias_match = resolve_alias(query)
+    if alias_match:
+        logger.debug(f"Resolved '{query}' → '{alias_match}' via alias")
+        return (alias_match, query.title())
+    return None
 
 
 async def search_yahoo(query: str) -> Optional[Tuple[str, str]]:
@@ -254,16 +294,10 @@ async def resolve_symbol(query: str) -> Tuple[str, Optional[str]]:
     Returns:
         (symbol, resolved_name) tuple. resolved_name is None if it was already a valid symbol.
     """
-    # Already looks like a valid symbol (uppercase, short)
-    if query.isupper() and len(query) <= 6 and query.isalpha():
-        return (query, None)
-    
-    # Check alias table first (instant)
-    alias_match = resolve_alias(query)
-    if alias_match:
-        logger.debug(f"Resolved '{query}' → '{alias_match}' via alias")
-        return (alias_match, query.title())
-    
+    known = resolve_offline(query)
+    if known:
+        return known
+
     # Fallback to Yahoo search
     yahoo_result = await search_yahoo(query)
     if yahoo_result:
