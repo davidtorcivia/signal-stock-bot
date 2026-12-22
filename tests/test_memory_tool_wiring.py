@@ -126,3 +126,19 @@ async def test_duplicate_registration_collapses_to_oldest_hash(tmp_path: Path):
         name_registry=registry, bot_id=3,
     )
     assert "hedge fund out of Brooklyn" in preamble
+
+
+@pytest.mark.asyncio
+async def test_near_duplicate_add_keeps_the_corrected_text(tmp_path):
+    store = MemoryStore(db_path=str(tmp_path / "m.db"))
+    fact = ("David holds {} shares of NVDA at an average cost of 120 dollars "
+            "and plans to sell after the March earnings call")
+    row = dict(context_id=7, subject_key="free:david", subject_label="David",
+               kind="fact", bot_id=3)
+    first = await store.add(content=fact.format(100), **row)
+    second = await store.add(content=fact.format(400), **row)
+    assert first == second
+    rows = await store.list_for_subject(
+        context_id=7, subject_key="free:david", bot_id=3,
+    )
+    assert [r["content"] for r in rows] == [fact.format(400)]

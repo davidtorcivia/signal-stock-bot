@@ -197,8 +197,9 @@ class MemoryStore:
         """Insert a memory. Returns the row id, or None on bad input.
 
         Dedup: if a row with the same (context_id, subject_key, kind)
-        already holds near-duplicate content, return that row's id
-        instead of inserting a parallel one. Read+write runs under
+        already holds near-duplicate content, overwrite it with the new
+        wording and return its id instead of inserting a parallel one.
+        Read+write runs under
         BEGIN IMMEDIATE so two concurrent writers can't both miss the
         duplicate and insert.
         """
@@ -235,6 +236,14 @@ class MemoryStore:
                 )
                 for row in await cursor.fetchall():
                     if _is_near_duplicate(row[1], content):
+                        # The differing words may be the point: a changed
+                        # number or date in an otherwise identical fact.
+                        await db.execute(
+                            "UPDATE context_memories SET content = ?, "
+                            "source_user_hash = ?, source_message_at = ?, "
+                            "updated_at = ? WHERE id = ?",
+                            (content, speaker, source_message_at, now, row[0]),
+                        )
                         await db.commit()
                         return row[0]
 
