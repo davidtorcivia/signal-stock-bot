@@ -114,15 +114,23 @@ def calculate_bollinger_bands(closes: pd.Series, period: int = 20, std_dev: floa
 
 
 def calculate_rsi(closes: pd.Series, period: int = 14) -> pd.Series:
-    """Calculate Relative Strength Index."""
+    """Relative Strength Index with Wilder's smoothing, matching !rsi.
+
+    The first `period` bars have no value yet and read as a neutral 50.
+    """
+    if len(closes) <= period:
+        return pd.Series(50.0, index=closes.index)
     delta = closes.diff()
-    gain = (delta.where(delta > 0, 0)).rolling(window=period, min_periods=1).mean()
-    loss = (-delta.where(delta < 0, 0)).rolling(window=period, min_periods=1).mean()
-    
-    # Avoid division by zero
-    rs = gain / loss.replace(0, np.inf)
-    rsi = 100 - (100 / (1 + rs))
-    return rsi.fillna(50)  # Default to neutral
+
+    def smooth(moves: pd.Series) -> pd.Series:
+        seeded = moves.copy()
+        seeded.iloc[:period] = np.nan
+        seeded.iloc[period] = moves.iloc[1:period + 1].mean()
+        return seeded.ewm(alpha=1 / period, adjust=False).mean()
+
+    # No losses gives infinity and so 100; no movement at all gives 0/0.
+    rs = smooth(delta.clip(lower=0)) / smooth(-delta.clip(upper=0))
+    return (100 - 100 / (1 + rs)).fillna(50)
 
 
 class ChartGenerator:

@@ -29,7 +29,7 @@ def calculate_ema(closes: list, period: int) -> float:
 
 
 def calculate_rsi(closes: list, period: int = 14) -> float:
-    """Calculate Relative Strength Index."""
+    """Calculate Relative Strength Index with Wilder's smoothing, as charting sites do."""
     if len(closes) < period + 1:
         return None
     
@@ -44,11 +44,14 @@ def calculate_rsi(closes: list, period: int = 14) -> float:
             gains.append(0)
             losses.append(abs(change))
     
-    avg_gain = sum(gains[-period:]) / period
-    avg_loss = sum(losses[-period:]) / period
+    avg_gain = sum(gains[:period]) / period
+    avg_loss = sum(losses[:period]) / period
+    for gain, loss in zip(gains[period:], losses[period:]):
+        avg_gain = (avg_gain * (period - 1) + gain) / period
+        avg_loss = (avg_loss * (period - 1) + loss) / period
     
     if avg_loss == 0:
-        return 100
+        return 100 if avg_gain else 50
     
     rs = avg_gain / avg_loss
     rsi = 100 - (100 / (1 + rs))
@@ -526,7 +529,8 @@ class RSICommand(BaseCommand):
         symbol, _ = await resolve_symbol(ctx.args[0])
         
         try:
-            bars = await self.providers.get_historical(symbol, "3mo", "1d")
+            # A year, because the smoothing carries on from the first bar
+            bars = await self.providers.get_historical(symbol, "1y", "1d")
             if not bars or len(bars) < 15:
                 return CommandResult.error(f"Insufficient data for {symbol}")
             
