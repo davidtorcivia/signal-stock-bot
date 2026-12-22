@@ -356,7 +356,7 @@
             </td>
             <td>${{ "%.2f"|format(op.market_value) }}</td>
             <td class="{{ 'gain' if op.unrealized_pnl >= 0 else 'loss' }}">
-                {{ "%+,.2f"|format(op.unrealized_pnl) }}
+                {{ "{:+,.2f}".format(op.unrealized_pnl) }}
                 ({{ "%+.2f"|format(op.unrealized_pct * 100) }}%)
             </td>
             <td>{{ op.expires_str }}</td>

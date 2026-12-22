@@ -440,3 +440,38 @@ async def test_daily_cap_lifts_the_next_day(store, answering_client):
 
     answering_client._utc_date = lambda: "2999-01-01"
     assert await answering_client.think("q", user_hash="u") == "notes"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("notes", ["", "Set it."])
+async def test_tool_models_changes_survive_a_failed_writer(store, notes):
+    """Otherwise the person asks again and gets a second alert."""
+    client = ToolBotClient(store, bot_id=1)
+    replies = [
+        {"role": "assistant", "content": "", "tool_calls": [{
+            "id": "1", "type": "function",
+            "function": {"name": "bot__alert", "arguments": "{}"},
+        }]},
+        {"role": "assistant", "content": notes},
+    ]
+
+    async def chat(*_args, **_kwargs):
+        return replies.pop(0)
+
+    async def dispatch(call, messages, *_a, **_k):
+        messages.append({
+            "role": "tool", "tool_call_id": call["id"], "name": "bot__alert",
+            "content": "Alert #1 set",
+        })
+
+    client._chat_call = chat
+    client._dispatch_tool_call = dispatch
+    ctx = _ctx(Bot(id=1, slug="sigil", display_name="Sigil"))
+    content, *_ = await client._run_tool_loop(
+        messages=[{"role": "user", "content": "x"}],
+        tools=[{"type": "function", "function": {"name": "bot__alert"}}],
+        caller_ctx=ctx, attachments=[], cfg={"max_tool_rounds": 3},
+        sender_tail="1", group_id="!G",
+    )
+    assert "Alert #1 set" in ctx.done_note
+    assert notes in content and (notes or "Alert #1 set" in content)

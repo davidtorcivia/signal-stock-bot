@@ -691,10 +691,6 @@ class DeepThinkClient:
             execute=execute_call, attachments=attachments,
             source_key=source_key,
             durable_ledger=getattr(self, "durable_tool_ledger", None),
-            empty_response=(
-                f"({self._role_label} produced no final answer — the model "
-                "stopped while still reasoning)"
-            ),
             incomplete_fallback=(
                 f"({self._role_label} exhausted its {max_rounds}-round tool "
                 "budget without enough completed evidence for a safe answer)"
@@ -705,8 +701,14 @@ class DeepThinkClient:
             outcome.stop_reason, outcome.rounds, outcome.calls,
             outcome.parallel_batches,
         )
+        if caller_ctx is not None and outcome.done_note:
+            caller_ctx.done_note = outcome.done_note
+        content = outcome.content or outcome.done_note or (
+            f"({self._role_label} produced no final answer — the model "
+            "stopped while still reasoning)"
+        )
         return (
-            outcome.content, outcome.tool_history,
+            content, outcome.tool_history,
             outcome.tokens_in, outcome.tokens_out,
         )
 

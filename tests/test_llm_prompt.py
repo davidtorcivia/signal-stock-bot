@@ -1277,3 +1277,12 @@ async def test_only_a_reset_command_wipes_history(tmp_path, message, wipes):
     )
     kept = [t["content"] for t in await history.load("group:g")]
     assert ("earlier question" in kept) is not wipes
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reply", [LLMError("down"), {"role": "assistant", "content": ""}])
+async def test_what_the_tool_model_did_is_reported_when_the_writer_fails(reply):
+    ctx = _ask_ctx("alert me when AAPL hits 200")
+    ctx.done_note = "Alert #1 set"
+    result = await AskCommand(_ScriptedLLM(reply), _NoopHistory()).execute(ctx)
+    assert result.success and "Alert #1 set" in result.text

@@ -331,8 +331,8 @@ class _FrozenDatetime(dt.datetime):
     @classmethod
     def fromtimestamp(cls, ts, tz=None):
         if tz is None:
-            return dt.datetime.fromtimestamp(ts)
-        return dt.datetime.fromtimestamp(ts, tz=tz)
+            return datetime.fromtimestamp(ts)
+        return datetime.fromtimestamp(ts, tz=tz)
 
 
 @pytest.mark.asyncio
@@ -942,11 +942,16 @@ async def test_orders_watcher_fires_stop_loss(store, open_market):
     (505.0, 500.0, False),  # 2:1 split
     (960.0, 500.0, True),   # a real one-day crash
     (905.0, 890.0, True),
+    (600.0, 890.0, True),   # stop placed today, after a jump
+    (590.0, 600.0, True),   # fell while the market was closed
 ])
-async def test_stop_loss_is_held_when_the_ticker_looks_split(
+async def test_stop_loss_is_held_only_after_a_split(
     store, open_market, caplog, prev_close, price, fires,
 ):
     class _Quotes:
+        async def get_split_dates(self, symbol):
+            return [] if fires else [dt.date.today() + dt.timedelta(days=1)]
+
         async def get_quote(self, symbol):
             return SimpleNamespace(price=price, prev_close=prev_close)
 
@@ -965,7 +970,7 @@ async def test_stop_loss_is_held_when_the_ticker_looks_split(
     else:
         assert stats["filled"] == stats["failed"] == 0
         assert position.qty == pytest.approx(0.9)
-        assert caplog.text.count("looks like a stock split") == 1
+        assert caplog.text.count("NOT firing stop") == 1
 
 
 @pytest.mark.asyncio
@@ -1175,3 +1180,66 @@ async def test_status_parallelizes_quote_fetches(store, open_market):
     assert by_ticker["AAPL"]["mark_price"] == pytest.approx(200.0)
     assert by_ticker["TSLA"]["mark_price"] == pytest.approx(300.0)
     assert by_ticker["NVDA"]["mark_price"] == pytest.approx(100.0)
+
+
+@pytest.mark.asyncio
+async def test_btc_is_the_coin_in_paper_trades_too(store, open_market):
+    """!price BTC quotes the coin, so an order on BTC can't be for the ETF."""
+    from src.commands.ask_command import AskCommand
+    from src.commands.base import CommandContext
+
+    executor = PaperPortfolioExecutor(
+        store, _FakeProviders({"BTC": 45.0, "BTC-USD": 100_000.0, "ETH": 30.0}),
+    )
+    ask = AskCommand(llm=None, history=object(), portfolio_executor=executor)
+    ctx = CommandContext(
+        sender="+1", group_id="g", raw_message="", command="ask", args=[],
+    )
+    key = ctx.portfolio_key()
+    await ask._handle_portfolio_tool("portfolio_buy", {"ticker": "BTC", "dollars": 100, "reason": "r"}, ctx, [])
+    assert (await store.get_position(key, "BTC-USD")).qty == pytest.approx(0.001)
+    assert await store.get_position(key, "BTC") is None
+    # Shares bought before the change can still be sold.
+    await store.buy(key, "ETH", qty=1.0, price=30.0)
+    await ask._handle_portfolio_tool("portfolio_sell", {"ticker": "ETH", "qty": 1, "reason": "r"}, ctx, [])
+    assert await store.get_position(key, "ETH") is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["order", "settlement"])
+async def test_fill_is_announced_when_only_the_follow_up_was_written_up(store, kind):
+    from src.commands.base import CommandResult
+    from src.llm.tool_runtime import DONE_NOTE_HEADER
+    from src.paper_portfolio_orders import OrdersWorker
+
+    sent = []
+
+    async def send(recipient=None, message=None, **_):
+        sent.append(message)
+
+    async def execute(ctx):
+        return CommandResult.ok(f"{DONE_NOTE_HEADER}\nAlert #1 set")
+
+    async def policy(_group):
+        return SimpleNamespace(allows_command=lambda _c: True, default_bot_id=None)
+
+    worker = OrdersWorker(
+        store=store, executor=None, signal_handler=SimpleNamespace(send_message=send),
+        ask_command=SimpleNamespace(execute=execute),
+        context_registry=SimpleNamespace(get_by_key=policy),
+    )
+    if kind == "order":
+        await worker._fire_bot_reaction("group:g", [SimpleNamespace(
+            id=7, side="sell", status="filled", fill_qty=10.0, fill_price=200.0,
+            ticker="TSLA", kind="stop", trigger_price=210.0, reason="stop",
+            fill_note=None, contract_symbol=None,
+        )])
+        assert "Sold 10.0000 TSLA" in sent[0]
+    else:
+        await worker._fire_settlement_reaction("group:g", [{
+            "contract": "TSLA260116C00200000", "underlying": "TSLA", "qty": 1,
+            "intrinsic": 0.0, "proceeds": 0.0, "realized_pnl": -50.0,
+            "option_type": "call", "strike": 200.0, "spot": 190.0,
+        }])
+        assert "expired worthless" in sent[0]
+    assert len(sent) == 1 and "Alert #1 set" in sent[0]

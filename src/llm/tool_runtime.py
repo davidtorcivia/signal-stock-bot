@@ -187,10 +187,13 @@ _DURABLE_MUTATIONS = frozenset({
 _BOOKKEEPING_TOOLS = frozenset({"remember", "portfolio_journal_append"})
 
 
+DONE_NOTE_HEADER = "Done, but I couldn't write it up:"
+
+
 def _done_note(done: list[str]) -> str:
     if not done:
         return ""
-    return "Done, but I couldn't write it up:\n" + "\n".join(done)
+    return f"{DONE_NOTE_HEADER}\n" + "\n".join(done)
 
 
 def is_read_only_tool(name: str) -> bool:
@@ -673,6 +676,7 @@ class ToolLoopRuntime:
                 return ToolLoopOutcome(
                     content, tool_history, total_in + t_in, total_out + t_out,
                     round_idx, call_count, parallel_batches, "wall_timeout",
+                    _done_note(done),
                 )
 
             try:
@@ -767,6 +771,7 @@ class ToolLoopRuntime:
                     content, tool_history, total_in + t_in, total_out + t_out,
                     round_idx + 1, call_count, parallel_batches,
                     "call_budget" if budget_exhausted else "stagnation",
+                    _done_note(done),
                 )
 
         reason = f"the {self.max_rounds}-round tool budget was exhausted"
@@ -777,4 +782,5 @@ class ToolLoopRuntime:
         return ToolLoopOutcome(
             content, tool_history, total_in + t_in, total_out + t_out,
             self.max_rounds, call_count, parallel_batches, "round_budget",
+            _done_note(done),
         )

@@ -99,6 +99,7 @@ from ..llm.output_safety import (
     strip_tool_call_leak as _strip_tool_call_leak,
 )
 from ..signal.message_text import normalize_signal_text
+from ..utils import resolve_offline
 from ..signal.audio import AUDIO_OUTPUT_FORMAT, AUDIO_OUTPUT_MIME
 from ..bots.models import (
     AUDIO_PART_STYLE_AUDIO_URL,
@@ -1828,6 +1829,20 @@ class AskCommand(BaseCommand):
                 image_note = ""
 
             return render_status(snap, bot_name=self._bot_label(caller_ctx)) + image_note
+
+        if name in ("portfolio_buy", "portfolio_sell", "portfolio_place_order"):
+            # "BTC" means the coin here too, as it does for !price. Shares
+            # already held under the literal ticker can still be sold.
+            typed = str(args.get("ticker") or "").strip().upper()
+            listed, _ = resolve_offline(typed) or (typed, None)
+            if listed == f"{typed}-USD":
+                selling = name == "portfolio_sell" or args.get("side") == "sell"
+                if not (
+                    selling
+                    and await executor.store.get_position(ctx_key, typed)
+                    and not await executor.store.get_position(ctx_key, listed)
+                ):
+                    args = {**args, "ticker": listed}
 
         if name == "portfolio_buy":
             ticker = str(args.get("ticker") or "").strip().upper()
@@ -4010,7 +4025,9 @@ class AskCommand(BaseCommand):
             return CommandResult.error(f"LLM not configured: {e}")
         except LLMError as e:
             logger.warning(f"LLM error for {ctx.sender[-4:]}: {e}")
-            return CommandResult.error(_public_llm_error(e))
+            if not ctx.done_note:
+                return CommandResult.error(_public_llm_error(e))
+            answer = ctx.done_note
 
         # A finished chart or card is worth sending even when the model wrote
         # nothing. Silence is a valid choice for spontaneous and scheduled runs.
@@ -4021,6 +4038,8 @@ class AskCommand(BaseCommand):
             and not ctx.automation_source
             else ""
         )
+        if not ctx.implicit_reason:
+            answer = answer or ctx.done_note
         answer = answer or caption
         if not answer:
             return CommandResult.error("LLM returned no answer.")

@@ -769,6 +769,9 @@ async def test_short_settlement_says_what_happened_to_the_cash(
         async def get_quote(self, symbol):
             return SimpleNamespace(price=spot)
 
+        async def get_split_dates(self, symbol):
+            return []
+
     await _write_put(
         store, strike=100.0, qty=1, premium=2.0, expiration=time.time() - 60,
     )
@@ -813,6 +816,32 @@ async def test_a_contract_is_not_settled_across_a_split(
     held = await store.get_option_position(CTX, "ACME991231P00100000")
     assert (held is None) is bool(settled)
     assert caplog.text.count("NOT settling") == (0 if settled else 1)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("splits, settled", [
+    ("since", 0),    # split while held: a missed quote must not write it off
+    ("unknown", 0),  # can't tell yet
+    ([], 1),         # a dead ticker is still cleaned up
+])
+async def test_missed_quote_does_not_write_off_a_contract_held_for_a_split(
+    store, splits, settled,
+):
+    from src.paper_portfolio_executor import PaperPortfolioExecutor
+
+    class _Yahoo(_StubProviders):
+        async def get_split_dates(self, symbol):
+            if splits == "unknown":
+                raise RuntimeError("offline")
+            return splits and [dt.date.today() + dt.timedelta(days=1)]
+
+    await store.buy_option(
+        CTX, contract_symbol="ACME991231C00100000", underlying="ACME",
+        option_type="call", strike=100.0, expiration=time.time() - 2 * DAY,
+        qty=1, premium=2.0,
+    )
+    stats = await PaperPortfolioExecutor(store, _Yahoo()).settle_expired_options()
+    assert stats["settled"] == settled
 
 
 # ── one row, one collateral basis ──────────────────────────────────────────

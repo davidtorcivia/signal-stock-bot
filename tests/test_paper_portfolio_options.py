@@ -61,6 +61,9 @@ class FakeProvider:
     async def get_quote(self, ticker):
         return _FakeQuote(self.spot)
 
+    async def get_split_dates(self, symbol):
+        return []
+
     async def get_option_quote(self, symbol):
         premium = self.contract_premiums.get(symbol, self.option_premium)
         return _FakeOptionQuote(premium, symbol=symbol)
@@ -523,3 +526,40 @@ async def test_should_fire_options_uses_premium(executor):
     # At premium 5.00+ it must fire.
     assert order.should_fire(5.00)
     assert order.should_fire(7.50)
+
+
+def test_admin_portfolio_page_shows_a_portfolio_with_an_option(store):
+    import asyncio
+    import threading
+
+    from flask import Flask
+
+    from src.admin.blueprint import create_admin_blueprint
+    from src.paper_portfolio_executor import PaperPortfolioExecutor
+    from src.settings_store import SettingsStore
+    from tests.admin_login import log_in
+
+    loop = asyncio.new_event_loop()
+    threading.Thread(target=loop.run_forever, daemon=True).start()
+    try:
+        asyncio.run_coroutine_threadsafe(store.buy_option(
+            "group:g", contract_symbol="AAPL991231C00175000", underlying="AAPL",
+            option_type="call", strike=175.0, expiration=time.time() + 9e6,
+            qty=1, premium=2.0,
+        ), loop).result(10)
+        app = Flask(__name__)
+        app.secret_key = "t"
+        create_admin_blueprint(
+            app=app, password_hash=b"x",
+            settings_store=SettingsStore(f"{store.db_path}.settings"),
+            signal_handler=None, loop=loop, admin_phone="+1",
+            portfolio_store=store,
+            portfolio_executor=PaperPortfolioExecutor(store, FakeProvider(option_premium=2.5)),
+        )
+        client = app.test_client()
+        log_in(client)
+        page = client.get("/admin/portfolios")
+        assert page.status_code == 200
+        assert "+50.00" in page.text
+    finally:
+        loop.call_soon_threadsafe(loop.stop)

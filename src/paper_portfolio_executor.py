@@ -177,6 +177,13 @@ class PaperPortfolioExecutor:
             self._held_for_split.add(key)
             logger.error(message)
 
+    async def _split_since(self, symbol: str, ts: float) -> Optional[dt.date]:
+        """First split of `symbol` after the ET day of `ts`, or None.
+        Raises if the split history couldn't be read."""
+        since = dt.datetime.fromtimestamp(ts, tz=_ET).date()
+        splits = await self.providers.get_split_dates(symbol)
+        return next((d for d in splits if d > since), None)
+
     async def _stop_predates_split(self, order: Order) -> bool:
         """True if this triggered order is a share sell-stop whose trigger
         is in pre-split dollars. Positions and orders aren't adjusted for
@@ -190,12 +197,24 @@ class PaperPortfolioExecutor:
         prev_close = getattr(quote, "prev_close", None)
         if not prev_close or prev_close >= _SPLIT_STOP_RATIO * order.trigger_price:
             return False
+        # The close alone can't tell: the stop may be newer than it, or the
+        # price fell while the market was shut and nobody was watching.
+        try:
+            split = await self._split_since(order.ticker, order.created_at)
+        except Exception as e:
+            logger.warning(
+                f"orders watcher: split lookup failed for {order.ticker} "
+                f"({e}); stop #{order.id} waits for the next tick"
+            )
+            return True
+        if split is None:
+            return False
         self._hold_for_split(
             order.id,
             f"orders watcher: NOT firing stop #{order.id} on {order.ticker}: "
-            f"yesterday's close ${prev_close:.2f} was already far below its "
-            f"${order.trigger_price:.2f} trigger, which looks like a stock "
-            f"split. Positions and orders are not split-adjusted: correct "
+            f"the stock split on {split}, after the order was placed, so its "
+            f"${order.trigger_price:.2f} trigger is in pre-split dollars. "
+            f"Positions and orders are not split-adjusted: correct "
             f"both in the portfolio database, or cancel the order",
         )
         return True
@@ -210,19 +229,20 @@ class PaperPortfolioExecutor:
         opened = [t.ts for t in trades if t.contract_symbol == op.contract_symbol]
         if not opened:
             return False
-        opened_on = dt.datetime.fromtimestamp(min(opened), tz=_ET).date()
         try:
-            splits = await self.providers.get_split_dates(op.underlying)
+            split = await self._split_since(op.underlying, min(opened))
         except Exception as e:
-            logger.debug(f"settle: split lookup failed for {op.underlying}: {e}")
-            return False
-        since = [d for d in splits if d > opened_on]
-        if not since:
+            logger.warning(
+                f"settle: split lookup failed for {op.underlying} ({e}); "
+                f"{op.contract_symbol} stays open until the next sweep"
+            )
+            return True
+        if split is None:
             return False
         self._hold_for_split(
             key,
             f"settle: NOT settling {op.contract_symbol} "
-            f"(ctx={op.context_key}): {op.underlying} split on {since[0]}, "
+            f"(ctx={op.context_key}): {op.underlying} split on {split}, "
             f"after the contract was opened, so its strike is in pre-split "
             f"dollars. It stays open until the portfolio is corrected in "
             f"the database or reset",
@@ -1705,6 +1725,8 @@ class PaperPortfolioExecutor:
             if spot is None:
                 stale_seconds = now - op.expiration
                 if stale_seconds > _SETTLEMENT_STALE_GRACE_SECONDS:
+                    if await self._option_predates_split(op):
+                        continue
                     logger.warning(
                         f"settle: underlying {op.underlying} unquotable "
                         f"and contract expired {stale_seconds/3600:.1f}h "

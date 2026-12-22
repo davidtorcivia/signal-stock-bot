@@ -64,6 +64,9 @@ class CommandContext:
     # command. The trading cron reads this to suppress the chat post
     # when the writer chose to sit out — no moves means no message.
     portfolio_mutation_count: int = 0
+    # What the research or tool model changed for this command, reported if
+    # the writer that should have said so fails.
+    done_note: str = ""
     # Memory preamble built for this turn (see memory.build_preamble).
     # Set by ask_command so the deep_think tool dispatch can pass the
     # same memories to the deep model.

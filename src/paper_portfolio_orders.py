@@ -32,6 +32,7 @@ import asyncio
 import logging
 
 from .commands.base import CommandContext
+from .llm.tool_runtime import DONE_NOTE_HEADER
 from .paper_portfolio import (
     PortfolioStore, SHORT, SOURCE_ORDER, parse_portfolio_key,
 )
@@ -369,6 +370,9 @@ class OrdersWorker:
         plural = "s" if n != 1 else ""
         header = f"⌁ Option{plural} settled at expiration"
         body = result.text or ""
+        if body.startswith(DONE_NOTE_HEADER):
+            # It names only the follow-up, not what set it off.
+            body = "\n".join([*map(self._format_settlement, settlements), "", body])
         if not body.startswith("⌁") and not body.startswith("🔔"):
             body = f"{header}\n\n{body}"
         sender_handler = (
@@ -650,6 +654,8 @@ class OrdersWorker:
         plural = "s" if n != 1 else ""
         header = f"🔔 Order trigger{plural} fired"
         body = result.text or ""
+        if body.startswith(DONE_NOTE_HEADER):
+            body = "\n".join([*map(self._format_resolution, orders), "", body])
         if not body.startswith("🔔"):
             body = f"{header}\n\n{body}"
 
