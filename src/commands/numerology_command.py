@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import datetime as dt
 import logging
+import unicodedata
 from typing import Optional
 
 import dateparser
@@ -101,29 +102,25 @@ def personal_day(birth: dt.date, today: dt.date) -> int:
     )
 
 
+def _letters(name: str) -> list[str]:
+    """The name's letters in A-Z, accents dropped: José → J O S E."""
+    plain = unicodedata.normalize("NFKD", name).upper()
+    return [c for c in plain if c in _LETTER_VALUE]
+
+
 def expression_number(name: str) -> int:
     """Sum every letter's value, reduce. The 'destiny' number."""
-    return _reduce(sum(
-        _LETTER_VALUE.get(c, 0) for c in name.upper() if c.isalpha()
-    ))
+    return _reduce(sum(_LETTER_VALUE[c] for c in _letters(name)))
 
 
 def soul_urge_number(name: str) -> int:
-    """Vowels-only — what drives them internally."""
-    return _reduce(sum(
-        _LETTER_VALUE[c]
-        for c in name.upper()
-        if c in _VOWELS
-    ))
+    """Vowels-only — what drives them internally. 0 for a name with none."""
+    return _reduce(sum(_LETTER_VALUE[c] for c in _letters(name) if c in _VOWELS))
 
 
 def personality_number(name: str) -> int:
-    """Consonants-only — the outward-facing self."""
-    return _reduce(sum(
-        _LETTER_VALUE[c]
-        for c in name.upper()
-        if c.isalpha() and c not in _VOWELS
-    ))
+    """Consonants-only — the outward-facing self. 0 for a name with none."""
+    return _reduce(sum(_LETTER_VALUE[c] for c in _letters(name) if c not in _VOWELS))
 
 
 _DATEPARSER_SETTINGS = {
@@ -163,6 +160,9 @@ def _split_args(args: list[str]) -> tuple[Optional[dt.date], Optional[str]]:
         if take > len(args):
             continue
         head = " ".join(args[:take]).strip().rstrip(",")
+        # "April Jones", "Dan Brown" and "Sun Li" start like dates too
+        if not any(c.isdigit() for c in head):
+            continue
         date = _try_parse_date(head)
         if date is not None:
             name_tokens = args[take:]
@@ -191,6 +191,11 @@ class NumerologyCommand(BaseCommand):
                 "Give me a birthdate, a name, or both. "
                 "Examples: `!numerology 1990-05-15`, "
                 "`!numerology May 15 1990 David Smith`."
+            )
+
+        if birth is None and not _letters(name):
+            return CommandResult.error(
+                "I can only work with names written in A-Z letters."
             )
 
         today = dt.date.today()
@@ -226,11 +231,12 @@ class NumerologyCommand(BaseCommand):
         if name:
             if birth is not None:
                 lines.append("")
-            ex = expression_number(name)
-            su = soul_urge_number(name)
-            ps = personality_number(name)
-            lines.append(f"  Expression:  *{ex}* — {_NUMBER_MEANING[ex]}")
-            lines.append(f"  Soul urge:   *{su}* — {_NUMBER_MEANING[su]}")
-            lines.append(f"  Personality: *{ps}* — {_NUMBER_MEANING[ps]}")
+            for label, number in (
+                ("Expression:  ", expression_number(name)),
+                ("Soul urge:   ", soul_urge_number(name)),
+                ("Personality: ", personality_number(name)),
+            ):
+                if number:  # "Lynn" has no vowels, so no soul urge
+                    lines.append(f"  {label}*{number}* — {_NUMBER_MEANING[number]}")
 
         return CommandResult(text="\n".join(lines), success=True, styled=True)

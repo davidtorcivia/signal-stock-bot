@@ -9,7 +9,9 @@ import datetime as dt
 
 import pytest
 
+from src.commands.base import CommandContext
 from src.commands.numerology_command import (
+    NumerologyCommand,
     _reduce,
     birthday_number,
     expression_number,
@@ -211,3 +213,41 @@ def test_split_args_name_only():
 
 def test_split_args_empty():
     assert _split_args([]) == (None, None)
+
+
+@pytest.mark.parametrize("name", [
+    "April Jones", "May Parker", "June Carter Cash", "Dan Brown", "Sun Li",
+])
+def test_split_args_names_that_start_like_a_date(name):
+    assert _split_args(name.split()) == (None, name)
+
+
+# ---------- the command -----------------------------------------------------
+
+async def _numerology(text):
+    return await NumerologyCommand().execute(CommandContext(
+        sender="+15550001111", group_id=None, raw_message=f"!numerology {text}",
+        command="numerology", args=text.split(),
+    ))
+
+
+@pytest.mark.asyncio
+async def test_accents_do_not_change_the_reading():
+    accented, plain = await _numerology("José García"), await _numerology("Jose Garcia")
+    assert accented.success
+    assert accented.text.splitlines()[1:] == plain.text.splitlines()[1:]
+
+
+@pytest.mark.asyncio
+async def test_a_name_without_vowels_has_no_soul_urge():
+    result = await _numerology("Lynn Byrd")
+    assert result.success
+    assert "Expression" in result.text and "Personality" in result.text
+    assert "Soul urge" not in result.text
+
+
+@pytest.mark.asyncio
+async def test_a_name_in_another_script_gets_an_answer_not_an_empty_reading():
+    result = await _numerology("Лев Толстой")
+    assert not result.success
+    assert "A-Z" in result.text
