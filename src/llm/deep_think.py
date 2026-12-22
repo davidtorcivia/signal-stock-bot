@@ -360,6 +360,9 @@ class DeepThinkClient:
         the dashboard shows usage either way. Enforcement is gated on
         `caps_enabled` so admins can monitor before turning it on.
         """
+        # A capped caller never reaches _record_call_attempt, so without this
+        # yesterday's count would lock them out past midnight.
+        self._maybe_roll_day()
         if not cfg["caps_enabled"]:
             return None
         if cfg["user_daily_cap"] > 0:

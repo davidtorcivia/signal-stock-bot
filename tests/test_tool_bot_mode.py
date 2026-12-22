@@ -429,3 +429,14 @@ async def test_over_long_context_loses_its_start(
     prompt = answering_client.prompts[0]
     assert ("peanut allergy" in prompt) is kept
     assert prompt.count("old chatter") <= 1
+
+
+@pytest.mark.asyncio
+async def test_daily_cap_lifts_the_next_day(store, answering_client):
+    store.set("deep_think_caps_enabled", "1")
+    store.set("deep_think_user_daily_cap", "1")
+    assert await answering_client.think("q", user_hash="u") == "notes"
+    assert "daily cap" in await answering_client.think("q", user_hash="u")
+
+    answering_client._utc_date = lambda: "2999-01-01"
+    assert await answering_client.think("q", user_hash="u") == "notes"
