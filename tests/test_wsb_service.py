@@ -143,6 +143,11 @@ def test_parse_analysis_prose_fallback():
     assert tldr == t  # prose fallback reuses the blurb for the chat tldr
 
 
+def test_parse_analysis_json_with_raw_line_breaks():
+    text = '{"headline": "Apes", "tldr": "t", "teaser": "x",\n"body_markdown": "## Vibe\n\n- Long."}'
+    assert _parse_analysis(text, date="2026-06-02") == ("Apes", "x", "## Vibe\n\n- Long.", "t")
+
+
 # ---- service.run ------------------------------------------------------------
 
 @pytest.mark.asyncio
@@ -211,6 +216,19 @@ async def test_run_deep_think_unavailable_returns_none(service, tmp_path):
     # nothing persisted, no page written (slot not burned)
     assert await service.store.get_by_date("2026-06-02") is None
     assert not (tmp_path / "site" / "wsb" / "2026-06-02.html").exists()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reply", [
+    '{"headline": "Apes at it again", "tldr": "SPCE ate the th',
+    '```json\n{"headline": "Apes at it again", "tldr": "SPCE ate the th',
+    'Here you go:\n```json\n{"headline": "Apes at it again", "tldr": "SPCE',
+    '{"headline": "Apes at it again"}',
+])
+async def test_run_does_not_publish_broken_json(service, reply):
+    out = await service.run(deep_think_client=_FakeDeepThink(reply), now=NOW)
+    assert out is None
+    assert await service.store.recent(5) == []
 
 
 @pytest.mark.asyncio
