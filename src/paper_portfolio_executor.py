@@ -1706,6 +1706,7 @@ class PaperPortfolioExecutor:
                 "spot": spot,
                 "realized_pnl": result.get("realized_pnl") or 0.0,
                 "proceeds": result.get("proceeds") or 0.0,
+                "cost": result.get("cost") or 0.0,
                 "side": SHORT if is_short else LONG,
                 "collateral_released": result.get("collateral_released") or 0.0,
                 "force_settled": spot is None,

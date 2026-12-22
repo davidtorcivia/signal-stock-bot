@@ -10,6 +10,7 @@ against an obligation, and equity still counts it.
 import tempfile
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -748,6 +749,33 @@ async def test_settlement_leaves_an_unquotable_short_open(store):
     assert stats["settled"] == 0
     assert stats["errors"] == 1
     assert await store.get_option_position(CTX, "ACME991231P00100000") is not None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("spot, outcome", [
+    (98.0, "short settled ITM — paid $200.00, $10,000.00 collateral released"),
+    (105.0, "short expired worthless — kept the premium, "
+            "$10,000.00 collateral released"),
+])
+async def test_short_settlement_says_what_happened_to_the_cash(
+    store, spot, outcome,
+):
+    from src.paper_portfolio_executor import PaperPortfolioExecutor
+    from src.paper_portfolio_orders import OrdersWorker
+
+    class _Quotes:
+        async def get_quote(self, symbol):
+            return SimpleNamespace(price=spot)
+
+    await _write_put(
+        store, strike=100.0, qty=1, premium=2.0, expiration=time.time() - 60,
+    )
+    stats = await PaperPortfolioExecutor(store, _Quotes()).settle_expired_options()
+    [settlement] = stats["settlements"]
+    assert outcome in OrdersWorker._format_settlement(settlement)
+    prompt = OrdersWorker._build_settlement_prompt([settlement])
+    assert outcome in prompt
+    assert "returned to cash" not in prompt
 
 
 # ── one row, one collateral basis ──────────────────────────────────────────
