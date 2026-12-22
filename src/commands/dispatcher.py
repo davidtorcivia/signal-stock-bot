@@ -322,11 +322,17 @@ class CommandDispatcher:
             text=message[:240],
         )
 
-        # Cap oversized messages early — protects the regex/NLP path
+        # Cap oversized messages early — protects the regex/NLP path. Only
+        # someone talking to the bot hears about it; a long paste into the
+        # group is cut short and carries on as ordinary chatter.
+        truncated = False
         if len(message) > self.max_message_length:
-            return CommandResult.error(
-                f"Message too long (max {self.max_message_length} chars)."
-            )
+            if mentioned or group_id is None or message.lstrip().startswith(self.prefix):
+                return CommandResult.error(
+                    f"Message too long (max {self.max_message_length} chars)."
+                )
+            message = message[:self.max_message_length]
+            truncated = True
 
         # Resolve access policy for this chat once per message. The
         # caller (signal handler) may have already resolved it for
@@ -459,6 +465,7 @@ class CommandDispatcher:
             if (
                 not bot_will_reply
                 and self.enable_inline_symbols
+                and not truncated
                 and self.extract_inline_symbols(message)
             ):
                 # "$AAPL" gets a quote but "oh $hit" gets silence, and only
@@ -581,7 +588,8 @@ class CommandDispatcher:
 
         # Try inline symbol detection if enabled. A question about a $SYMBOL
         # goes to the LLM below; the symbol alone still gets the quick quote.
-        if self.enable_inline_symbols and not (
+        # A ticker somewhere in a long paste isn't a request for either.
+        if self.enable_inline_symbols and not truncated and not (
             llm_chat and self._says_more_than_symbols(message, addressed_bot)
         ):
             symbols = self.extract_inline_symbols(message)

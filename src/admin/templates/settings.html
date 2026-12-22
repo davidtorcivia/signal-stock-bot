@@ -35,7 +35,7 @@
         <div class="fields">
             {{ field("bot_name", "Bot name", values.get("bot_name")) }}
             {{ field("user_rate_limit", "User rate limit", values.get("user_rate_limit"), type="number", attrs='min="1"', hint="Messages per user per minute.") }}
-            {{ field("max_message_length", "Max message length", values.get("max_message_length"), type="number", attrs='min="1"', hint="Longer inbound messages are dropped.") }}
+            {{ field("max_message_length", "Max message length", values.get("max_message_length"), type="number", attrs='min="1"', hint="Longer messages to the bot are refused; other group messages are cut to this.") }}
         </div>
     </section>
 

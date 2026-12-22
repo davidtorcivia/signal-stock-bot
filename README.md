@@ -877,7 +877,7 @@ Comparing $MSFT and $GOOGL today
 | `COMMAND_PREFIX` | No | `!` | Command prefix |
 | `LOG_LEVEL` | No | `INFO` | Logging level |
 | `USER_RATE_LIMIT` | No | `30` | Max requests/min per user (live-editable) |
-| `MAX_MESSAGE_LENGTH` | No | `4000` | Reject inbound messages longer than this (live-editable) |
+| `MAX_MESSAGE_LENGTH` | No | `4000` | Refuse commands, DMs and mentions longer than this; other group messages are cut to it (live-editable) |
 | `ADMIN_NUMBERS` | No | — | Comma-separated phone numbers with admin privileges. The first one receives the 2FA code. A Signal UUID can be listed too, for people who hide their number |
 
 #### Provider API keys

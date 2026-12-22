@@ -77,7 +77,7 @@ class Config:
 
     # Security
     webhook_secret: str = ""  # If set, /webhook requires matching X-Webhook-Secret header
-    max_message_length: int = 4000  # Drop messages longer than this
+    max_message_length: int = 4000  # Longer ones are refused, or cut if not meant for the bot
 
     # Admin web UI (optional). If password hash and secret key are both set,
     # routes are mounted under /admin/*.

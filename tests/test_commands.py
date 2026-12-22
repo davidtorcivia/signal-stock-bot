@@ -544,3 +544,35 @@ class TestInlineSymbols:
             sender="u", message="$HIT", group_id=group_id, mentioned=mentioned,
         )
         assert result.text.endswith("not found")
+
+
+class TestOversizedMessage:
+    PASTE = "Shares of $NVDA rose. " * 10
+
+    @pytest.fixture
+    def d(self):
+        d = CommandDispatcher(
+            max_message_length=50, group_log=AsyncMock(),
+            settings_store=MagicMock(),
+        )
+        d.settings_store.get_int.side_effect = lambda key, default, **kw: (
+            10 if key == "group_context_messages" else default
+        )
+        d.settings_store.get_stripped.return_value = ""
+        d.register(_Recorder("price", []))
+        return d
+
+    async def test_paste_into_the_group_is_logged_but_not_answered(self, d):
+        assert await d.dispatch(sender="u", message=self.PASTE, group_id="g") is None
+        assert d.group_log.append.await_args.args == ("g", "u", self.PASTE[:50])
+
+    @pytest.mark.parametrize("group_id, mentioned, message", [
+        (None, False, PASTE), ("g", True, PASTE), ("g", False, "!price " + PASTE),
+    ])
+    async def test_someone_talking_to_the_bot_is_told(
+        self, d, group_id, mentioned, message,
+    ):
+        result = await d.dispatch(
+            sender="u", message=message, group_id=group_id, mentioned=mentioned,
+        )
+        assert "Message too long" in result.text
