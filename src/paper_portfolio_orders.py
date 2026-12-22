@@ -346,7 +346,10 @@ class OrdersWorker:
             # post-settle journaling from user-initiated or order-fire
             # !ask invocations.
             automation_source="settle",
-            history_text="[your options expired and settled]",
+            history_text=(
+                "[your options expired and settled]\n"
+                + self._describe_settlements(settlements)
+            ),
         )
         try:
             result = await self.ask.execute(ctx)
@@ -416,9 +419,8 @@ class OrdersWorker:
         return text
 
     @staticmethod
-    def _build_settlement_prompt(settlements: list[dict]) -> str:
-        """Compose the synthetic-!ask body briefing the bot on which
-        contracts just settled and asking for a short reaction."""
+    def _describe_settlements(settlements: list[dict]) -> str:
+        """One line of facts per contract that settled."""
         from .options_symbols import friendly_name as _friendly
         lines = []
         for s in settlements:
@@ -444,7 +446,13 @@ class OrdersWorker:
                 f"${s['proceeds']:,.2f} returned to cash. "
                 f"Realized P/L: ${s['realized_pnl']:+,.2f}"
             )
-        body = "\n".join(lines)
+        return "\n".join(lines)
+
+    @staticmethod
+    def _build_settlement_prompt(settlements: list[dict]) -> str:
+        """Compose the synthetic-!ask body briefing the bot on which
+        contracts just settled and asking for a short reaction."""
+        body = OrdersWorker._describe_settlements(settlements)
         return (
             f"One or more of your option positions just settled at "
             f"expiration while you weren't looking. Here's the rundown:\n\n"
@@ -626,7 +634,9 @@ class OrdersWorker:
             # Tag any follow-up trades from this !ask as order-driven
             # so the trade ledger is honest about provenance.
             automation_source=SOURCE_ORDER,
-            history_text="[update on your resting orders]",
+            history_text=(
+                "[update on your resting orders]\n" + self._describe_orders(orders)
+            ),
         )
         try:
             result = await self.ask.execute(ctx)
@@ -686,9 +696,8 @@ class OrdersWorker:
             )
 
     @staticmethod
-    def _build_reaction_prompt(orders: list) -> str:
-        """Compose the synthetic-!ask body that briefs the bot on
-        which orders just resolved and asks for a short reaction."""
+    def _describe_orders(orders: list) -> str:
+        """One line of facts per order that filled or failed."""
         lines = []
         for o in orders:
             if o.status == "filled":
@@ -712,7 +721,13 @@ class OrdersWorker:
                     f"Executor said: {o.fill_note or '(no detail)'}. "
                     f"Original thesis: {o.reason or '(none)'}"
                 )
-        body = "\n".join(lines)
+        return "\n".join(lines)
+
+    @staticmethod
+    def _build_reaction_prompt(orders: list) -> str:
+        """Compose the synthetic-!ask body that briefs the bot on
+        which orders just resolved and asks for a short reaction."""
+        body = OrdersWorker._describe_orders(orders)
         return (
             f"One or more of your conditional orders just resolved while "
             f"you weren't looking. Here's what happened:\n\n"

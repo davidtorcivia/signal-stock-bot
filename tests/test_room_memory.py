@@ -271,6 +271,65 @@ async def test_a_scheduled_post_is_kept_without_its_instructions(room):
     assert "check in" not in prompt and "9999" not in prompt
 
 
+def scheduled(room):
+    return room.context(
+        "+15559999999", "Write the pre-market note.", message_timestamp=None,
+        history_text="[scheduled post: Pre-market]",
+    )
+
+
+async def test_a_scheduled_post_sees_the_newest_message(room):
+    await room.says(MAYA, "please don't buy anything today")
+    await room.ask.execute(scheduled(room))
+    assert "please don't buy anything today" in room.llm.prompt()
+
+
+async def test_what_was_said_during_a_scheduled_post_reaches_the_next_answer(room):
+    await room.says(ROB, "morning all")
+    say = room.llm.chat_messages
+
+    async def slow(*args, **kwargs):
+        await room.says(MAYA, "I'm selling my NVDA at the open")
+        return await say(*args, **kwargs)
+    room.llm.chat_messages = slow
+    await room.ask.execute(scheduled(room))
+    room.llm.chat_messages = say
+    await room.asks(DAVE, "was that a bad idea?")
+    prompt = room.llm.prompt()
+    assert "I'm selling my NVDA at the open" in prompt
+    assert "morning all" not in prompt
+
+
+async def test_quoting_a_person_never_points_at_a_scheduled_post(room):
+    stamp = await room.says(ROB, "morning all")
+    await room.ask.execute(scheduled(room))
+    prior = await room.history.load(f"group:{room.GROUP}", include_internal=True)
+    assert prior[-1]["_source_message_ts"] == stamp
+    candidates = room.ask._history_turn_candidates(prior)
+    assert {c["source_message_ts"] for c in candidates} == {None}
+
+
+async def test_why_an_order_failed_stays_in_the_conversation(room):
+    from src.paper_portfolio_orders import OrdersWorker
+    worker = OrdersWorker(
+        store=None, executor=None, ask_command=room.ask,
+        signal_handler=SimpleNamespace(send_message=AsyncMock()),
+        context_registry=SimpleNamespace(
+            get_by_key=AsyncMock(return_value=room.policy),
+        ),
+    )
+    room.policy.allows_command = lambda name: True
+    room.llm.replies = ["My Apple bid got rejected."]
+    await worker._fire_bot_reaction(f"group:{room.GROUP}", [SimpleNamespace(
+        id=1, status="failed", kind="limit", side="buy", ticker="AAPL",
+        trigger_price=240.0, fill_note="Insufficient cash", reason="cheap",
+    )])
+    await room.asks(MAYA, "why was it rejected?")
+    prompt = room.llm.prompt()
+    assert "Executor said: Insufficient cash" in prompt
+    assert "This is your moment" not in prompt
+
+
 # --- where posts are recorded ---------------------------------------------------
 
 

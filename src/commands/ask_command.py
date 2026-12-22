@@ -726,7 +726,12 @@ class AskCommand(BaseCommand):
                 "role": turn.get("role"),
                 "raw_content": turn.get("_raw_content") or "",
                 "created_at": turn.get("_created_at"),
-                "source_message_ts": turn.get("_source_message_ts"),
+                # On an answer it marks how far a scheduled post had read,
+                # not which message this is.
+                "source_message_ts": (
+                    turn.get("_source_message_ts")
+                    if turn.get("role") == "user" else None
+                ),
                 "sender_tail": turn.get("_sender_tail"),
                 "sender": None,
                 "bot_id": None,
@@ -806,11 +811,20 @@ class AskCommand(BaseCommand):
             getattr(ctx.policy, "purge_floor_at", None)
             if ctx.policy is not None else None
         )
-        msgs = await recent_around(
-            self.group_log, ctx.group_id, limit, ctx.message_timestamp, floor_at,
-        )
+        if ctx.history_text:
+            # A scheduled run has no message of its own in the log to skip.
+            msgs = await self.group_log.recent(
+                ctx.group_id, limit=limit, floor_at=floor_at,
+            )
+        else:
+            msgs = await recent_around(
+                self.group_log, ctx.group_id, limit, ctx.message_timestamp, floor_at,
+            )
         if not msgs:
             return "", []
+        ctx.seen_message_ts = next(
+            (m["message_ts"] for m in reversed(msgs) if m.get("message_ts")), None,
+        )
 
         # Ambient context is a delta, not a rolling replay. Once this bot has
         # answered, chatter older than the question it answered has already
@@ -831,6 +845,9 @@ class AskCommand(BaseCommand):
             ),
             None,
         )
+        if answered_ts is None and last_reply is not None:
+            # A scheduled post answers nobody; its own row says how far it read.
+            answered_ts = last_reply.get("_source_message_ts")
         answered_at = next(
             (
                 i for i, msg in enumerate(msgs)
@@ -1404,8 +1421,11 @@ class AskCommand(BaseCommand):
             outcome.parallel_batches,
         )
         # An unprompted reply may choose silence; anyone who asked needs to
-        # hear what was done, or they will ask for it again.
-        if not outcome.content and not caller_ctx.implicit_reason:
+        # hear what was done, or they will ask for it again. A failed call
+        # isn't a choice.
+        if not outcome.content and (
+            not caller_ctx.implicit_reason or outcome.stop_reason == "llm_error"
+        ):
             if outcome.kept and not caller_ctx.automation_source:
                 return outcome.kept
             return outcome.done_note
@@ -4226,6 +4246,9 @@ class AskCommand(BaseCommand):
                         user_hash=user_hash, sender_tail=sender_tail,
                         turns_per_user=live_turns,
                         bot_id=bot_id_for_turn,
+                        source_message_ts=(
+                            ctx.seen_message_ts if ctx.history_text else None
+                        ),
                         parent_turn_ref=current_user_turn_ref,
                     )
         except Exception as e:

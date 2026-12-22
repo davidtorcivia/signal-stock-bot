@@ -62,6 +62,8 @@ class CommandContext:
     # What conversation history records in place of the question, when the
     # question is a scheduler's instructions rather than something said.
     history_text: Optional[str] = None
+    # Signal timestamp of the newest group message the prompt was built from.
+    seen_message_ts: Optional[int] = None
     # Incremented by the portfolio tool dispatcher each time a mutating
     # tool (buy/sell/place_order/cancel_order) succeeds during this
     # command. The trading cron reads this to suppress the chat post

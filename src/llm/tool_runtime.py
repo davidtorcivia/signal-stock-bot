@@ -720,13 +720,13 @@ class ToolLoopRuntime:
                     round_idx + 1, call_count, parallel_batches, "complete",
                     _done_note(done), kept,
                 )
-            # After a trade, "logging that in my journal" is no substitute for
-            # saying the trade happened, so the done note stands instead.
-            kept = (
-                str(assistant.get("content") or "").strip() or kept
-                if not done and all(tool_call_name(call) in _NOTE_TOOLS for call in calls)
-                else ""
-            )
+            beside = str(assistant.get("content") or "").strip()
+            if any(tool_call_name(call) not in _NOTE_TOOLS for call in calls):
+                kept = ""
+            elif beside:
+                # It may be a full answer or only "logging that in my journal",
+                # so the changes it might not mention go out with it.
+                kept = "\n\n".join(filter(None, (beside, "\n".join(done))))
 
             remaining = self.max_calls - call_count
             budget_exhausted = remaining <= 0 or len(calls) > remaining

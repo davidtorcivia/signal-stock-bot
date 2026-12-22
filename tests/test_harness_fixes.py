@@ -105,13 +105,18 @@ JOURNAL = ("portfolio_journal_append", {"text": "x"})
 
 
 @pytest.mark.parametrize("last", ["", LLMError("503")])
-async def test_a_journal_line_does_not_stand_in_for_a_trade(note_room, last):
+@pytest.mark.parametrize("fields", [{}, {"implicit_reason": "a question"}])
+async def test_a_line_beside_a_journal_entry_goes_out_with_the_trade(
+    note_room, last, fields,
+):
     room = note_room(
-        ("", [("portfolio_buy", {})]), ("Logging my thesis.", [JOURNAL]), last,
+        ("", [("portfolio_buy", {})]), ("And no, not INTC.", [JOURNAL]), last,
     )
-    text = (await room.asks(DAVE, "buy 10 NVDA")).text
-    assert "Done, but I couldn't write it up" in text
-    assert "Logging my thesis" not in text
+    result = await room.asks(DAVE, "buy NVDA. INTC too?", **fields)
+    if fields and not last:
+        assert not result.success  # it chose to say nothing
+    else:
+        assert result.text == "And no, not INTC.\n\ndone"
 
 
 async def test_a_scheduled_run_that_fails_after_a_note_counts_as_failed(note_room):
