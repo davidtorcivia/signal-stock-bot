@@ -684,9 +684,9 @@ class EmojiReactor:
         """Return a short human-readable reason when this (group, bot) has
         spent its reaction budget, else None.
 
-        Enforced AFTER the LLM decides, which is the point: the model's
-        judgement ranks candidates, the budget rations how many of them
-        actually land. Counts real sent reactions only — `_recent` is
+        Checked before the LLM call, which a spent budget makes pointless,
+        and again after it, since another reaction may have landed while
+        the model was thinking. Counts real sent reactions only — `_recent` is
         appended just once Signal has accepted the reaction.
 
         In-memory, so the budget resets on process restart. That's a
@@ -900,8 +900,8 @@ class EmojiReactor:
         should_respond (else the user gets two replies) and emoji_react
         (else the bot decorates a message it is simultaneously answering).
 
-        The three cheap emoji gates — `bot_will_reply`, `min_length`, and
-        the sender/group cooldowns — suppress the emoji_react tool rather
+        The cheap emoji gates — `bot_will_reply`, `min_length`, the
+        sender/group cooldowns, a hush, and a spent budget — suppress the emoji_react tool rather
         than abandoning the call, because should_respond rides on the same
         LLM request and has its own, independent gating. Returning early here would silently couple them: a raised
         emoji cooldown would throttle spontaneous replies, and since
@@ -963,7 +963,7 @@ class EmojiReactor:
                     if not self.is_hushed(group_id, getattr(b, "id", None))
                 ]
 
-            # The three cheap emoji gates. Each records WHY emoji_react is
+            # The cheap emoji gates. Each records WHY emoji_react is
             # off the table without deciding on its own that the whole call
             # is pointless — see the docstring. First match wins; the order
             # runs most-definitive first.
@@ -991,6 +991,8 @@ class EmojiReactor:
                 emoji_skip_reason = "cooldown"
             elif self.is_hushed(group_id, bot_id_for_scope):
                 emoji_skip_reason = "hushed"
+            elif self._budget_exceeded(group_id, cfg, bot_id=bot_id_for_scope):
+                emoji_skip_reason = "budget"
             offer_emoji = emoji_skip_reason is None
 
             # Per-context prompt override wins over the global reactor prompt

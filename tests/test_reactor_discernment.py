@@ -220,6 +220,48 @@ async def test_hourly_budget_blocks_reaction(store):
 
 
 @pytest.mark.asyncio
+async def test_spent_budget_skips_the_model_call(store):
+    """No reaction can land, so there is nothing to pay the model for."""
+    store.set("reactor_hourly_budget", "1")
+    reactor, llm, signal = _reactor(store, tool_calls=[_react_call("🔥")])
+    reactor._recent[("group:abc", 1)] = deque([(time.time(), "A", "x", "😬", None)])
+
+    await _fire(reactor)
+    llm.chat_messages.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_spent_budget_still_reaches_should_respond(store):
+    store.set("reactor_hourly_budget", "1")
+    store.set("natural_response_enabled", "1")
+    store.set("natural_response_cooldown", "0")
+    reactor, llm, signal = _reactor(store, tool_calls=[_respond_call()])
+    reactor.implicit_response_handler = AsyncMock()
+    reactor._recent[("group:abc", 1)] = deque([(time.time(), "A", "x", "😬", None)])
+
+    await _fire(reactor, policy=_policy(natural_response=True))
+    assert _tool_names(llm) == ["should_respond"]
+    reactor.implicit_response_handler.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_budget_spent_during_the_model_call_blocks_reaction(store):
+    store.set("reactor_hourly_budget", "1")
+    reactor, llm, signal = _reactor(store)
+
+    async def answer(*_a, **_kw):
+        reactor._recent[("group:abc", 1)] = deque(
+            [(time.time(), "A", "x", "😬", None)],
+        )
+        return {"content": "", "tool_calls": [_react_call("🔥")]}
+
+    llm.chat_messages = AsyncMock(side_effect=answer)
+    await _fire(reactor)
+    llm.chat_messages.assert_awaited_once()
+    signal.send_reaction.assert_not_called()
+
+
+@pytest.mark.asyncio
 async def test_budget_does_not_start_a_cooldown(store):
     """A suppressed pick is invisible to users, so it must not mute this
     sender — otherwise an unseen non-event throttles the natural-response
