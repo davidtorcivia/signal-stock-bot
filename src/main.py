@@ -1052,6 +1052,7 @@ def build_app(config: Config):
         ).result(timeout=60)
     except Exception as e:
         logger.error(f"MCP auto-start error: {e}")
+    asyncio.run_coroutine_threadsafe(mcp_manager.keep_enabled_running(), loop)
 
     # Pre-warm the Pyodide sandbox so the writer LLM's first call doesn't
     # eat the bundle-load + wheel-download cost (~10-15s otherwise).

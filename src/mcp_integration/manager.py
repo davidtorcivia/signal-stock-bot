@@ -34,6 +34,12 @@ try:  # mcp 2.x renamed it and moved headers onto the http client
 except ImportError:
     streamable_http_client = None  # type: ignore
 
+try:
+    from mcp.shared.exceptions import ConnectionClosedError, SessionNotFoundError
+    _LOST_ERRORS: tuple = (ConnectionClosedError, SessionNotFoundError)
+except ImportError:  # older SDKs raise a plain McpError
+    _LOST_ERRORS = ()
+
 from .models import MCPServerConfig, MCPTool
 from .registry import MCPRegistry
 
@@ -63,10 +69,24 @@ def _field(obj, *names, default=None):
 TOOL_CALL_TIMEOUT = 30.0
 # 60s allows a first-run `npx -y @some/package` to download its deps.
 STARTUP_TIMEOUT = 60.0
+# How often enabled servers with no live session are started again.
+RETRY_INTERVAL = 300.0
 
 
 class MCPSessionError(Exception):
     """Something went wrong with an MCP session."""
+
+
+def _connection_lost(e: Exception) -> bool:
+    """The server died, or (HTTP) came back without our session.
+
+    Older SDKs are matched on their wording, not on the error code: servers
+    use the same codes for errors of their own.
+    """
+    message = str(getattr(getattr(e, "error", None), "message", "")).lower()
+    return isinstance(e, _LOST_ERRORS) or message in (
+        "connection closed", "session terminated",
+    )
 
 
 class _MCPSession:
@@ -122,8 +142,11 @@ class _MCPSession:
             raise MCPSessionError(f"{self.config.name}: session exited before ready")
 
         if not self._ready.is_set():
-            # Timed out — stop the task and bail
-            self._stop.set()
+            # Timed out — kill the task and bail. It's stuck in the handshake,
+            # so it would never see the stop event, and its process would
+            # outlive every retry.
+            self._task.cancel()
+            await asyncio.wait({self._task}, timeout=10.0)
             raise MCPSessionError(f"{self.config.name}: startup timed out")
 
     async def stop(self) -> None:
@@ -138,6 +161,8 @@ class _MCPSession:
                     await self._task
                 except (asyncio.CancelledError, Exception):
                     pass
+            except Exception:
+                pass  # it had already died; _run logged why
         self._task = None
         self._session = None
         self._ready = None
@@ -276,9 +301,18 @@ class MCPManager:
         self.jev = None
         self._sessions: dict[int, _MCPSession] = {}
         self._lock = asyncio.Lock()
+        # Stopped on purpose, so not to be started again automatically.
+        self._stopped: set[int] = set()
+        self._restarts: set[asyncio.Task] = set()
 
     async def start_server(self, server_id: int) -> _MCPSession:
+        self._stopped.discard(server_id)
+        return await self._start(server_id)
+
+    async def _start(self, server_id: int) -> _MCPSession:
         async with self._lock:
+            if server_id in self._stopped:
+                raise MCPSessionError(f"Server {server_id} was stopped")
             existing = self._sessions.get(server_id)
             if existing and existing.running:
                 return existing
@@ -297,6 +331,7 @@ class MCPManager:
             return session
 
     async def stop_server(self, server_id: int) -> None:
+        self._stopped.add(server_id)
         async with self._lock:
             session = self._sessions.pop(server_id, None)
         if session:
@@ -310,11 +345,31 @@ class MCPManager:
     async def start_all_enabled(self) -> None:
         configs = await self.registry.list()
         for cfg in configs:
-            if cfg.enabled and cfg.id is not None:
+            if cfg.enabled and cfg.id is not None and cfg.id not in self._stopped:
                 try:
-                    await self.start_server(cfg.id)
+                    await self._start(cfg.id)
                 except Exception as e:
                     logger.error(f"MCP {cfg.name} failed to start: {e}")
+
+    async def keep_enabled_running(self) -> None:
+        """Bring back enabled servers that died or never came up."""
+        while True:
+            await asyncio.sleep(RETRY_INTERVAL)
+            try:
+                await self.start_all_enabled()
+            except Exception as e:
+                logger.error(f"MCP retry sweep failed: {e}")
+
+    async def _replace(self, server_id: int, dead: _MCPSession) -> None:
+        async with self._lock:
+            if self._sessions.get(server_id) is not dead:
+                return  # stopped, or another failed call got here first
+            del self._sessions[server_id]
+        await dead.stop()
+        try:
+            await self._start(server_id)
+        except Exception as e:
+            logger.error(f"MCP {dead.config.name} failed to restart: {e}")
 
     async def stop_all(self) -> None:
         for sid in list(self._sessions.keys()):
@@ -361,7 +416,17 @@ class MCPManager:
         server_name, _, tool_name = qualified_name.partition("__")
         if not tool_name:
             raise MCPSessionError(f"Invalid qualified tool name: {qualified_name!r}")
-        for s in self._sessions.values():
+        for sid, s in self._sessions.items():
             if s.config.name == server_name and s.running:
-                return await s.call_tool(tool_name, arguments)
+                try:
+                    return await s.call_tool(tool_name, arguments)
+                except Exception as e:
+                    if _connection_lost(e):
+                        # In the background: a start can take a minute. The
+                        # call isn't retried, since it may have gone through.
+                        logger.warning(f"MCP {server_name} died; restarting it")
+                        task = asyncio.create_task(self._replace(sid, s))
+                        self._restarts.add(task)
+                        task.add_done_callback(self._restarts.discard)
+                    raise
         raise MCPSessionError(f"MCP server '{server_name}' is not running")
