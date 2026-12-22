@@ -12,6 +12,8 @@ import time
 
 import pytest
 
+from src.bots.models import Bot
+from src.commands.ask_command import AskCommand
 from src.commands.base import CommandContext
 from src.commands.predict_command import (
     PREDICT_FOR_TOOL,
@@ -862,3 +864,44 @@ async def test_predictions_shows_the_person_you_name(store, tmp_path):
     unknown = await ask("@Zed")
     assert not unknown.success
     assert "Zed" in unknown.text and "Dave" in unknown.text
+
+
+@pytest.mark.asyncio
+async def test_bot_can_fix_its_own_prediction_only_in_the_chat_it_was_made(tmp_path):
+    store = PredictionStore(db_path=str(tmp_path / "p.db"))
+    ask = AskCommand(llm=None, history=object(), prediction_store=store)
+
+    def ctx(group_id):
+        return CommandContext(
+            sender="+15551234123", group_id=group_id, raw_message="",
+            command="ask", args=[],
+            bot=Bot(id=1, slug="sigil", display_name="Sigil"),
+        )
+
+    await ask._handle_predict_self_tool(
+        {"claim": "SPY below $700 by 2099-12-31"}, ctx("g1"),
+    )
+    fix = {"id": 1, "claim": "SPY below $710 by 2099-12-31"}
+
+    assert "different chat member" in await ask._handle_predict_update_tool(fix, ctx("g2"))
+    assert (await store.get(1)).threshold == 700
+    assert (await ask._handle_predict_update_tool(fix, ctx("g1"))).startswith("Updated")
+    assert (await store.get(1)).threshold == 710
+
+
+@pytest.mark.asyncio
+async def test_update_tool_still_refuses_another_members_prediction(tmp_path):
+    store = PredictionStore(db_path=str(tmp_path / "p.db"))
+    ask = AskCommand(llm=None, history=object(), prediction_store=store)
+    ctx = CommandContext(
+        sender="+15551234123", group_id="g1", raw_message="", command="ask",
+        args=[], bot=Bot(id=1, slug="sigil", display_name="Sigil"),
+    )
+    await store.create(
+        user_hash=hash_phone("+19998887777"), user_label="Dave", group_id="g1",
+        context_key=ctx.context_key(), claim="x", deadline_utc=time.time() + 9e6,
+    )
+    reply = await ask._handle_predict_update_tool(
+        {"id": 1, "claim": "SPY below $710 by 2099-12-31"}, ctx,
+    )
+    assert "different chat member" in reply

@@ -1558,6 +1558,12 @@ class AskCommand(BaseCommand):
 
         return await _compose(messages)
 
+    @staticmethod
+    def _bot_prediction_hash(caller_ctx: CommandContext) -> str:
+        """The user_hash this bot's own predictions are stored under."""
+        bot = getattr(caller_ctx, "bot", None)
+        return hash_phone(f"{BOT_SENDER}:{bot.id}" if bot else BOT_SENDER)
+
     async def _handle_predict_self_tool(
         self,
         args: dict,
@@ -1601,13 +1607,12 @@ class AskCommand(BaseCommand):
                 getattr(active_bot, "display_name", None)
                 or (self.name_registry.bot_name if self.name_registry else "Bot")
             )
-            bot_user_hash = hash_phone(f"{BOT_SENDER}:{active_bot.id}")
         else:
             bot_label = (
                 self.name_registry.bot_name
                 if self.name_registry is not None else "Bot"
             )
-            bot_user_hash = hash_phone(BOT_SENDER)
+        bot_user_hash = self._bot_prediction_hash(caller_ctx)
         try:
             pred_id = await store.create(
                 user_hash=bot_user_hash,
@@ -1669,7 +1674,8 @@ class AskCommand(BaseCommand):
         assert parsed is not None
 
         # Caller-as-predictor enforcement: the LLM tool can only revise
-        # the asker's own pending prediction, not someone else's. Without
+        # the asker's own pending prediction or one this bot made in this
+        # chat (its hash is the same everywhere), not someone else's. Without
         # this, a prompt-injected message in a group chat could coax
         # Sigil into rewriting another member's claim within their
         # 15-min grace window.
@@ -1678,6 +1684,14 @@ class AskCommand(BaseCommand):
         )
 
         try:
+            pred = await store.get(pred_id)
+            bot_hash = self._bot_prediction_hash(caller_ctx)
+            if (
+                pred is not None
+                and pred.user_hash == bot_hash
+                and pred.context_key == caller_ctx.context_key()
+            ):
+                caller_user_hash = bot_hash
             status = await store.update_pending(
                 pred_id,
                 claim=parsed["claim"],
