@@ -399,6 +399,22 @@ async def test_uuid_only_mention_resolves_to_named_bot_on_every_handler():
 
 
 @pytest.mark.asyncio
+async def test_uuid_only_quote_resolves_to_quoted_bot_on_every_handler():
+    """Replying to Artaud's message in a Sigil chat summons Artaud even when
+    Signal gives only the author's UUID."""
+    bots = _phoned_bots()
+    pool = _make_pool(bots)
+    _, sigil_h, artaud_h = _wire_dispatch_test(pool, bots)
+    sigil_h._bot_uuid = "uuid-sigil"
+    artaud_h._bot_uuid = "uuid-artaud"
+
+    msg = {"message": "explain yourself", "quote": {"authorUuid": "uuid-artaud"}}
+    for handler in (sigil_h, artaud_h):
+        bot, mentioned = await handler._resolve_addressed_bot(msg, "g1", _FakePolicy())
+        assert (mentioned, bot and bot.slug) == (True, "artaud")
+
+
+@pytest.mark.asyncio
 async def test_resolve_addressed_bot_set_both_mentioned():
     bots = _phoned_bots()
     pool = _make_pool(bots)

@@ -1075,6 +1075,10 @@ class SignalHandler:
             # (single-phone) or silently drops because no handler
             # recognized B's phone as its own (multi-phone).
             quoted_bot = self._lookup_bot_by_phone(quote_author_number)
+            pool = getattr(self.dispatcher, "signal_pool", None)
+            if quoted_bot is None and pool is not None and hasattr(pool, "bot_for_uuid"):
+                # Signal often hides the number; the UUID names the bot too.
+                quoted_bot = pool.bot_for_uuid(quote_author_uuid)
             if quoted_bot is not None:
                 return quoted_bot, True
             # Shared-phone fallback: quote author matches this handler's
