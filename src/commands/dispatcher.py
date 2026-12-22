@@ -272,7 +272,20 @@ class CommandDispatcher:
                 seen.add(upper)
                 symbols.append(upper)
         return symbols[:10]  # Limit to 10 symbols
-    
+
+    def _says_more_than_symbols(self, message: str, addressed_bot=None) -> bool:
+        """True if words remain once $SYMBOLs, @mentions and the bot's own
+        names are taken out."""
+        rest = SYMBOL_MENTION_PATTERN.sub(" ", message)
+        # "[@mention: ...]" is how a tapped mention arrives (message_text.py).
+        rest = re.sub(r"\[@mention[^\]]*\]|@\S+", " ", rest)
+        names = {self.bot_name}
+        if addressed_bot is not None:
+            names |= addressed_bot.alias_set()
+        for name in names:
+            rest = re.sub(rf"\b{re.escape(name)}\b", " ", rest, flags=re.IGNORECASE)
+        return re.search(r"\w", rest) is not None
+
     async def dispatch(
         self,
         sender: str,
@@ -544,8 +557,24 @@ class CommandDispatcher:
                 inbound_audio=inbound_audio,
             )
 
-        # Try inline symbol detection if enabled
-        if self.enable_inline_symbols:
+        is_dm = group_id is None
+
+        # If this context wants LLM-as-intent, route through !ask instead of
+        # the regex NLP parser. Every DM goes (it's a conversation, not a
+        # stock query that has to pass _looks_like_query); groups only when
+        # the bot is addressed.
+        llm_chat = (
+            (mentioned or is_dm)
+            and policy is not None
+            and getattr(policy, "llm_intent", False)
+            and self.ask_command is not None
+        )
+
+        # Try inline symbol detection if enabled. A question about a $SYMBOL
+        # goes to the LLM below; the symbol alone still gets the quick quote.
+        if self.enable_inline_symbols and not (
+            llm_chat and self._says_more_than_symbols(message, addressed_bot)
+        ):
             symbols = self.extract_inline_symbols(message)
             if symbols:
                 logger.info(f"Detected inline symbols: {symbols}")
@@ -563,19 +592,9 @@ class CommandDispatcher:
         # Try natural language intent parsing
         # In groups: Only triggers if explicitly mentioned
         # In DMs: Can trigger passively if it looks like a query
-        is_dm = group_id is None
         trigger_nlp = mentioned or (is_dm and self._looks_like_query(message))
 
-        # If this context wants LLM-as-intent, route through !ask instead of
-        # the regex NLP parser. Every DM goes (it's a conversation, not a
-        # stock query that has to pass _looks_like_query); groups only when
-        # the bot is addressed.
-        if (
-            (mentioned or is_dm)
-            and policy is not None
-            and getattr(policy, "llm_intent", False)
-            and self.ask_command is not None
-        ):
+        if llm_chat:
             # Strip a leading @mention so the LLM doesn't waste tokens on it.
             cleaned = re.sub(r'@\S+\s*', '', message, count=1) if mentioned else message
             cleaned = re.sub(

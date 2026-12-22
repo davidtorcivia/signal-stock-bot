@@ -4,8 +4,10 @@ Tests for bot commands.
 
 import pytest
 from datetime import datetime
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
+from src.bots.models import Bot
 from src.commands import (
     ChartCommand,
     CommandDispatcher,
@@ -463,3 +465,48 @@ class TestCommandChaining:
     async def test_typo_in_a_chain_still_gets_a_suggestion(self, chain):
         result = await chain.dispatch(sender="u", message="!price AAPL !newz AAPL")
         assert "Did you mean: !news" in result.text
+
+
+class TestInlineSymbols:
+    """$SYMBOL in ordinary text: quote card, LLM answer, or silence."""
+
+    LLM_CHAT = SimpleNamespace(
+        id=None, key="k", llm_intent=True, allows_command=lambda name: True,
+    )
+
+    @pytest.fixture
+    def seen(self):
+        return []
+
+    @pytest.fixture
+    def d(self, seen):
+        d = CommandDispatcher(bot_name="Sigil")
+        d.register(_Recorder("price", seen))
+        d.ask_command = _Recorder("ask", seen)
+        return d
+
+    @pytest.mark.parametrize("message, group_id, answered_by", [
+        ("Sigil what do you make of $NVDA guidance?", "g", "ask"),
+        ("Artaud why is $NVDA down", "g", "ask"),
+        ("thoughts on $NVDA?", None, "ask"),
+        ("$NVDA", None, "price"),
+        ("Sigil $NVDA?", "g", "price"),
+        ("Artaud: $NVDA $AMD", "g", "price"),
+        ("[@mention: ...0002] $NVDA", "g", "price"),
+    ])
+    async def test_question_about_a_symbol_goes_to_the_llm(
+        self, d, seen, message, group_id, answered_by,
+    ):
+        artaud = Bot(id=2, slug="artaud", display_name="Artaud", aliases=["artaud"])
+        await d.dispatch(
+            sender="u", message=message, group_id=group_id, mentioned=bool(group_id),
+            addressed_bot=artaud, policy=self.LLM_CHAT,
+        )
+        assert [name for name, _, _ in seen] == [answered_by]
+
+    async def test_unaddressed_group_symbol_keeps_the_quick_quote(self, d, seen):
+        await d.dispatch(
+            sender="u", message="nvda chat: $NVDA $AMD", group_id="g",
+            policy=self.LLM_CHAT,
+        )
+        assert [(n, a) for n, _, a in seen] == [("price", ["NVDA", "AMD"])]
