@@ -3090,6 +3090,89 @@ class AskCommand(BaseCommand):
             # legacy / no-factory paths — the mode gate treats that as off.
             tool_bot_client = self._tool_bot_for(ctx)
 
+            inbound_images = getattr(ctx, "inbound_images", None) or []
+            inbound_audio = getattr(ctx, "inbound_audio", None) or []
+            vision_active = (
+                bool(inbound_images)
+                and ctx.bot is not None
+                and getattr(ctx.bot, "vision_enabled", False)
+            )
+            audio_active = (
+                bool(inbound_audio)
+                and ctx.bot is not None
+                and getattr(ctx.bot, "audio_enabled", False)
+            )
+            # Research mode: when the active bot is configured for it
+            # (Artaud), deep_think runs the entire tool loop first and
+            # returns notes; the writer LLM then composes the final
+            # reply from those notes without tool access. This pairs a
+            # locally-trained writer (which carries the persona) with a
+            # cloud research model (which has the toolset). When the
+            # bot has no per-bot LLMClient yet (PR2 single-bot path),
+            # we still go through this branch — the same llm_client
+            # composes; only the tool-vs-no-tool split changes.
+            use_research_mode = (
+                ctx.bot is not None
+                and getattr(ctx.bot, "deep_think_mode", "replace") == "research"
+                and getattr(ctx.bot, "deep_think_enabled", True)
+                and deep_think_client is not None
+                and deep_think_client.status().get("ready")
+                and (ctx.policy is None or ctx.policy.allows_deep_think())
+            )
+            # Multimodal short-circuit: when the writer has images or
+            # audio on this turn, bypass research mode and let the writer
+            # run its own tool loop. deep_think wouldn't see the pixels or
+            # hear the clip (its model is text-context only here), and its
+            # notes would actively mislead the writer — typical failure
+            # mode is the notes apologize "I can't see the image" and the
+            # writer parrots that even though it has the bytes in its
+            # multimodal payload. Media turns get writer-direct routing;
+            # subsequent text-only turns continue using research mode
+            # normally.
+            if use_research_mode and (vision_active or audio_active):
+                logger.info(
+                    f"{'Vision' if vision_active else 'Audio'} active — "
+                    "bypassing research mode for this turn "
+                    f"(bot={ctx.bot.slug})"
+                )
+                use_research_mode = False
+
+            # Tool-bot mode: a dedicated sibling runs the tool loop and
+            # self-gates (NOTOOLS) so the writer — a model with poor native
+            # tool-calling — never emits a tool call. Mutually exclusive
+            # with research mode (a bot's deep_think_mode is exactly one
+            # value). Same short-circuit rationale as research mode: the
+            # tool-bot can't see the pixels or hear the clip, so media
+            # turns route to the writer's own loop instead.
+            use_tool_bot_mode = (
+                ctx.bot is not None
+                and getattr(ctx.bot, "deep_think_mode", "replace") == "tool_bot"
+                and tool_bot_client is not None
+                and tool_bot_client.status().get("ready")
+                and (ctx.policy is None or ctx.policy.allows_deep_think())
+            )
+            if use_tool_bot_mode and (vision_active or audio_active):
+                logger.info(
+                    f"{'Vision' if vision_active else 'Audio'} active — "
+                    "bypassing tool_bot mode for this turn "
+                    f"(bot={ctx.bot.slug})"
+                )
+                use_tool_bot_mode = False
+
+            # In both modes another model runs the tools, so this one must not
+            # be told to call any.
+            writer_has_tools = not (use_research_mode or use_tool_bot_mode)
+            deep_think_offered = (
+                writer_has_tools
+                and deep_think_client is not None
+                and deep_think_client.status().get("ready")
+                and (ctx.policy is None or ctx.policy.allows_deep_think())
+                and (
+                    ctx.bot is None
+                    or getattr(ctx.bot, "deep_think_enabled", True)
+                )
+            )
+
             # Long-term rolling summary, if one exists. Lives in the system
             # suffix so it bookends the persona; the XML tag tells the
             # model what it is (the inner text no longer needs a prose label).
@@ -3361,11 +3444,7 @@ class AskCommand(BaseCommand):
             # block below remains safe even when the directive isn't built
             # (deep_think disabled / unconfigured).
             deep_think_user_trigger = False
-            if (
-                deep_think_client is not None
-                and deep_think_client.status().get("ready")
-                and (ctx.policy is None or ctx.policy.allows_deep_think())
-            ):
+            if deep_think_offered:
                 # Strong hint — appended after the directive — when the
                 # user's CURRENT message contains an explicit ask-to-think-
                 # hard phrase. The base directive lives in persona space;
@@ -3609,12 +3688,7 @@ class AskCommand(BaseCommand):
             # memory so it has stronger recency-weight than any "answer
             # quickly" framing in summary or staleness blocks.
             deep_think_trigger_hint = ""
-            if (
-                deep_think_client is not None
-                and deep_think_client.status().get("ready")
-                and (ctx.policy is None or ctx.policy.allows_deep_think())
-                and deep_think_user_trigger
-            ):
+            if deep_think_offered and deep_think_user_trigger:
                 deep_think_trigger_hint = (
                     "USER EXPLICITLY ASKED YOU TO THINK HARD on the "
                     "current message. Call deep_think now — that's "
@@ -3750,6 +3824,27 @@ class AskCommand(BaseCommand):
                 StablePromptBlock("python_tool", _wrap_xml("python_tool", python_tool_directive)),
             ]
 
+            if not writer_has_tools:
+                tool_blocks = {
+                    "tarot_tool", "iching_tool", "portfolio_journal",
+                    "deep_think_tool", "mcp_broker", "memory_tools",
+                    "media_library", "python_tool",
+                }
+                stable_system_blocks = [
+                    block for block in stable_system_blocks
+                    if block.name not in tool_blocks
+                ]
+                stable_system_blocks.append(StablePromptBlock(
+                    "no_tools",
+                    _wrap_xml(
+                        "no_tools",
+                        "You have no tools on this turn. Anything looked up "
+                        "or done for you arrives as notes with the message. "
+                        "Never say you traded, saved, logged, looked up or "
+                        "drew something unless the notes say it happened.",
+                    ),
+                ))
+
             # Trigger user-message: optional group context, optional reply
             # target, then the live message wrapped in <current_message>
             # with an explicit "respond to this" instruction. The wrapper
@@ -3842,18 +3937,6 @@ class AskCommand(BaseCommand):
             # history for a few turns (see _inflate_image_history);
             # audio is one-shot outright — the descriptor already in the
             # turn text is what later rounds see.
-            inbound_images = getattr(ctx, "inbound_images", None) or []
-            inbound_audio = getattr(ctx, "inbound_audio", None) or []
-            vision_active = (
-                bool(inbound_images)
-                and ctx.bot is not None
-                and getattr(ctx.bot, "vision_enabled", False)
-            )
-            audio_active = (
-                bool(inbound_audio)
-                and ctx.bot is not None
-                and getattr(ctx.bot, "audio_enabled", False)
-            )
             if vision_active or audio_active:
                 parts: list[dict] = [
                     {"type": "text", "text": current_user_content}
@@ -3905,63 +3988,6 @@ class AskCommand(BaseCommand):
             messages = compiled_prompt.messages
             cache_plan = compiled_prompt.cache_plan
             attachments: list = []
-
-            # Research mode: when the active bot is configured for it
-            # (Artaud), deep_think runs the entire tool loop first and
-            # returns notes; the writer LLM then composes the final
-            # reply from those notes without tool access. This pairs a
-            # locally-trained writer (which carries the persona) with a
-            # cloud research model (which has the toolset). When the
-            # bot has no per-bot LLMClient yet (PR2 single-bot path),
-            # we still go through this branch — the same llm_client
-            # composes; only the tool-vs-no-tool split changes.
-            use_research_mode = (
-                ctx.bot is not None
-                and getattr(ctx.bot, "deep_think_mode", "replace") == "research"
-                and getattr(ctx.bot, "deep_think_enabled", True)
-                and deep_think_client is not None
-                and deep_think_client.status().get("ready")
-                and (ctx.policy is None or ctx.policy.allows_deep_think())
-            )
-            # Multimodal short-circuit: when the writer has images or
-            # audio on this turn, bypass research mode and let the writer
-            # run its own tool loop. deep_think wouldn't see the pixels or
-            # hear the clip (its model is text-context only here), and its
-            # notes would actively mislead the writer — typical failure
-            # mode is the notes apologize "I can't see the image" and the
-            # writer parrots that even though it has the bytes in its
-            # multimodal payload. Media turns get writer-direct routing;
-            # subsequent text-only turns continue using research mode
-            # normally.
-            if use_research_mode and (vision_active or audio_active):
-                logger.info(
-                    f"{'Vision' if vision_active else 'Audio'} active — "
-                    "bypassing research mode for this turn "
-                    f"(bot={ctx.bot.slug})"
-                )
-                use_research_mode = False
-
-            # Tool-bot mode: a dedicated sibling runs the tool loop and
-            # self-gates (NOTOOLS) so the writer — a model with poor native
-            # tool-calling — never emits a tool call. Mutually exclusive
-            # with research mode (a bot's deep_think_mode is exactly one
-            # value). Same short-circuit rationale as research mode: the
-            # tool-bot can't see the pixels or hear the clip, so media
-            # turns route to the writer's own loop instead.
-            use_tool_bot_mode = (
-                ctx.bot is not None
-                and getattr(ctx.bot, "deep_think_mode", "replace") == "tool_bot"
-                and tool_bot_client is not None
-                and tool_bot_client.status().get("ready")
-                and (ctx.policy is None or ctx.policy.allows_deep_think())
-            )
-            if use_tool_bot_mode and (vision_active or audio_active):
-                logger.info(
-                    f"{'Vision' if vision_active else 'Audio'} active — "
-                    "bypassing tool_bot mode for this turn "
-                    f"(bot={ctx.bot.slug})"
-                )
-                use_tool_bot_mode = False
 
             # The model that runs the tools in these modes never sees
             # `messages`, so give it the last few turns to resolve follow-ups.
