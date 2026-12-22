@@ -26,12 +26,21 @@ def _reactor(tmp_path):
 
 def test_is_hush():
     for t in ["shut up sigil", "Sigil, stop talking", "stfu", "pause",
-              "artaud time out", "ok enough", "go away bot"]:
-        assert is_hush(t), t
+              "artaud time out", "ok enough", "go away bot", "sigil, pause",
+              "stop sigil", "@Sigil quiet please!", "that\u2019s enough bot"]:
+        assert is_hush(t, ["sigil", "artaud"]), t
     for t in ["what happens when trading is paused for the day",
               "why did the stock stop going up", "can you be quiet?",
-              "TSLA looks quiet today, nothing moving at all"]:
-        assert not is_hush(t), t
+              "TSLA looks quiet today, nothing moving at all",
+              "my stop got hit", "stop loss hit", "@Sigil trading halt pause",
+              "quiet day", "$TSLA stop hit", "time to sleep"]:
+        assert not is_hush(t, ["sigil", "artaud"]), t
+
+
+def test_command_is_a_hush_only_when_unmistakable():
+    assert is_hush("!sigil shut up", ["sigil"], is_command=True)
+    for t in ["!alert AAPL stop 180", "!ask stop loss basics", "!stop"]:
+        assert not is_hush(t, ["sigil"], is_command=True), t
 
 
 def test_hush_escalates_and_resets(tmp_path, monkeypatch):
@@ -72,3 +81,37 @@ async def test_unaddressed_hush_only_hits_bot_that_just_chimed_in(tmp_path):
                         target_timestamp=2, bot=sigil, candidate_bots=[sigil, artaud])
     assert r.is_hushed("g", 2) and not r.is_hushed("g", 1)
     assert signal.send_reaction.await_args.kwargs["emoji"] == "🤐"
+
+
+@pytest.mark.asyncio
+async def test_trading_talk_does_not_mute(tmp_path):
+    r, _, _ = _reactor(tmp_path)
+    bot = Bot(id=1, slug="sigil", display_name="Sigil", aliases=["sigil"])
+    for i, (text, is_command) in enumerate([
+        ("!alert AAPL stop 180", True), ("@Sigil trading halt pause", False),
+    ]):
+        await r.maybe_react(sender="+1", message=text, group_id="g",
+                            target_timestamp=i + 1, bot_will_reply=True,
+                            is_command=is_command, bot=bot)
+    assert not r.is_hushed("g", 1)
+    # A tapped mention carries the account's profile name, not the bot's.
+    await r.maybe_react(sender="+1", message="[@mention: ...4810] pause",
+                        group_id="g", target_timestamp=9, bot_will_reply=True,
+                        bot=bot)
+    assert r.is_hushed("g", 1)
+
+
+@pytest.mark.asyncio
+async def test_dispatcher_flags_prefixed_commands():
+    import asyncio
+
+    from src.commands.dispatcher import CommandDispatcher
+
+    reactor = MagicMock()
+    reactor.maybe_react = AsyncMock(return_value=None)
+    d = CommandDispatcher(prefix="/", enable_inline_symbols=False, reactor=reactor)
+    for text, expected in [("/nosuchcommand stop", True), ("stop", False)]:
+        await d.dispatch(sender="+15551112222", message=text, group_id="g",
+                         target_timestamp=1)
+        await asyncio.sleep(0)
+        assert reactor.maybe_react.call_args.kwargs["is_command"] is expected

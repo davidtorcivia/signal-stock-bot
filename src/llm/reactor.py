@@ -251,20 +251,35 @@ _HUSH_STRONG = re.compile(
     r"go away|nobody asked)\b",
     re.I,
 )
-# Words that mean "be quiet" only in a short message: "sigil, pause" yes,
-# "sigil what happens when trading is paused" no.
+# Words that mean "be quiet" only when they are the whole message, give or
+# take a bot's name: "sigil, pause" yes, "my stop got hit" no.
 _HUSH_WEAK = re.compile(
-    r"\b(pause|time ?out|hush|shush|quiet|mute|enough|stop|silence|sleep)\b",
-    re.I,
+    r"(?:(?:please|ok|okay|just|that's|be) )*"
+    r"(?:pause|time ?out|hush|shush|quiet|mute|enough|stop|silence|sleep)"
+    r"(?: (?:now|it|please|already))*"
 )
+_MENTION_TOKEN = re.compile(r"\[@mention[^\]]*\]")
 
 
-def is_hush(text: str) -> bool:
+def _bare_words(text: str) -> str:
+    text = text.lower().replace("\u2019", "'")
+    return " ".join(re.sub(r"[^\w\s']", " ", text).split())
+
+
+def is_hush(text: str, names=(), is_command: bool = False) -> bool:
+    """`names` are what the bots go by. In a command ("!alert AAPL stop")
+    only the unmistakable phrases count."""
     if "?" in text:
         return False
     if _HUSH_STRONG.search(text):
         return True
-    return len(text.split()) <= 4 and bool(_HUSH_WEAK.search(text))
+    if is_command:
+        return False
+    words = _bare_words(text)
+    for name in sorted({_bare_words(n) for n in names} | {"bot"}, key=len, reverse=True):
+        if name:
+            words = re.sub(rf"\b{re.escape(name)}\b", " ", words)
+    return bool(_HUSH_WEAK.fullmatch(" ".join(words.split())))
 
 
 # Multi-bot chats: chat lines carry the author bot's name, so a follow-up
@@ -875,6 +890,7 @@ class EmojiReactor:
         candidate_bots: Optional[list] = None,
         inbound_images: Optional[list[dict]] = None,
         inbound_audio: Optional[list[dict]] = None,
+        is_command: bool = False,
     ) -> None:
         """Background task. Logs and swallows every error.
 
@@ -928,7 +944,14 @@ class EmojiReactor:
                 self._latest_msg.get(group_id, 0), target_timestamp,
             )
 
-            if is_hush(text):
+            names = {
+                n for b in [bot, *(candidate_bots or [])] if b is not None
+                for n in b.alias_set()
+            }
+            # In a message meant for the bot, a tapped mention is its name,
+            # whatever the account's profile is called.
+            hush_text = _MENTION_TOKEN.sub(" ", text) if bot_will_reply else text
+            if is_hush(hush_text, names, is_command):
                 await self._handle_hush(
                     sender, group_id, target_timestamp,
                     bot, candidate_bots, bot_will_reply,

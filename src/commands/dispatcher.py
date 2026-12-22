@@ -404,8 +404,9 @@ class CommandDispatcher:
             # when the dispatcher can already tell the message produces a
             # reply on its own — mention or prefixed command. Without this,
             # the user gets two replies for one message.
+            is_command = message.strip().startswith(self.prefix)
             bot_will_reply = (
-                mentioned or message.strip().startswith(self.prefix)
+                mentioned or is_command
             )
             # Multi-bot routing: hand the reactor the full enabled-bot
             # roster so the should_respond tool can pick which bot
@@ -453,6 +454,7 @@ class CommandDispatcher:
                 group_id=group_id,
                 target_timestamp=target_timestamp,
                 policy=policy,
+                is_command=is_command,
                 bot=reactor_bot,
                 candidate_bots=candidate_bots,
                 # The reactor's own model is text-only and scores the
