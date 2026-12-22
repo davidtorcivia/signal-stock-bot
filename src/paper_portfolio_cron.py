@@ -15,8 +15,10 @@ cancel_order); silent sit-outs don't post — checked via
 `ctx.portfolio_mutation_count` after the ask returns.
 
 Idempotency: `portfolio_cron_runs` row per (context_key, slot) is
-stamped after each successful fire; the worker checks the ET-day
-window before firing to avoid double-posting across restarts.
+stamped once a fire has traded, posted or decided to sit out; the worker
+checks the ET-day window before firing to avoid double-trading and
+double-posting across restarts. Only a fire that failed before making any
+trade is tried again on the next tick.
 
 Errors during a single context's firing don't kill the worker —
 logged and skipped. Same shape as predictions_resolver.run_forever.
@@ -251,8 +253,10 @@ class TradingCronWorker:
         return None
 
     async def _fire_for_context(self, ctx_key: str, slot: str) -> bool:
-        """Run one firing for one context+slot. Returns True if a post
-        actually went out (so the caller can stamp `mark_cron_fired`)."""
+        """Run one firing for one context+slot. Returns True if the slot
+        is done (so the caller can stamp `mark_cron_fired`), False to try
+        again on the next tick. Once a trade has gone through it is always
+        done, whatever failed afterwards: a retry would trade again."""
         # Unwrap per-bot scope so group_id routing + policy lookup
         # operate on the raw chat key. The embedded bot_id (when
         # present) is used below to route the synthetic !ask through
@@ -348,13 +352,16 @@ class TradingCronWorker:
             logger.exception(
                 f"Trading cron: ask failed for {ctx_key} {slot}: {e}"
             )
-            return False
+            return ctx.portfolio_mutation_count > 0
         if not result or not result.success:
             logger.warning(
                 f"Trading cron: ask returned unsuccessful for {ctx_key} {slot}: "
                 f"{getattr(result, 'text', '(none)')!r}"
             )
-            return False
+            # The prompts tell the writer to stay silent when it sits out,
+            # and !ask reports an empty reply as this error.
+            sat_out = "returned no answer" in (getattr(result, "text", "") or "")
+            return sat_out or ctx.portfolio_mutation_count > 0
 
         # No buys/sells/orders this cron — stay silent. The writer was
         # told its reply is suppressed in this case, so we skip the chat
@@ -381,7 +388,7 @@ class TradingCronWorker:
             logger.warning(
                 f"Trading cron: no signal handler for {ctx_key} {slot}; skipping"
             )
-            return False
+            return True
         try:
             await sender_handler.send_message(
                 recipient="",
@@ -394,7 +401,7 @@ class TradingCronWorker:
             logger.error(
                 f"Trading cron: send_message failed for {ctx_key} {slot}: {e}"
             )
-            return False
+            return True
 
         logger.info(
             f"Trading cron fired: {ctx_key} {slot} "

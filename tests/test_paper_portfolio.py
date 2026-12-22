@@ -544,6 +544,36 @@ async def test_cron_skips_holidays_and_early_closes(store, monkeypatch, now, fir
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("moves, outcome, send_fails, calls", [
+    (1, CommandResult.ok("bought"), True, 1),
+    (1, CommandResult.error("LLM error 502"), False, 1),
+    (1, RuntimeError("boom"), False, 1),
+    # Sitting out silently is a finished window, not a failure.
+    (0, CommandResult.error("LLM returned no answer."), False, 1),
+    # Nothing traded yet, so these are still retried.
+    (0, CommandResult.error("LLM error 502"), False, 3),
+    (0, RuntimeError("boom"), False, 3),
+])
+async def test_cron_never_reruns_a_window_that_traded(
+    store, monkeypatch, moves, outcome, send_fails, calls,
+):
+    await store.ensure_portfolio(CTX)
+
+    class _DeadSignal:
+        async def send_message(self, **kwargs):
+            raise TimeoutError("signal-api timed out")
+
+    ask = _CronAsk(moves=moves, outcome=outcome)
+    worker = _cron_worker(store, ask, _DeadSignal() if send_fails else None)
+    for minute in (45, 46, 47):
+        _set_cron_clock(
+            monkeypatch, datetime(2026, 4, 29, 9, minute, tzinfo=ET),
+        )
+        await worker.tick()
+    assert ask.calls == calls
+
+
+@pytest.mark.asyncio
 async def test_cron_fired_today_uses_et_day_window(store):
     """Stamping a fire at noon ET means cron_fired_today returns True
     for the rest of the ET day, then False after midnight ET."""
