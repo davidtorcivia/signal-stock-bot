@@ -732,10 +732,9 @@ class ChainCommand(BaseCommand):
     description = "List options contracts for an underlying"
     usage = "!chain AAPL [2026-06-20]"
     help_explanation = (
-        "Lists available options contracts for a ticker. Pass an "
-        "optional ISO expiration date to filter to one expiry. Returns "
-        "up to ~25 contracts sorted by strike. Use !opt <OCC> to quote "
-        "a specific contract."
+        "Lists the calls and puts nearest the current price, for the next "
+        "expiry or the ISO date you pass. Use !opt <OCC> to quote a "
+        "specific contract."
     )
 
     def __init__(self, provider_manager: ProviderManager):
@@ -769,11 +768,25 @@ class ChainCommand(BaseCommand):
             return CommandResult.ok(
                 f"No contracts found for {underlying}{exp_part}."
             )
-        chain.sort(key=lambda q: (q.expiration, q.type, q.strike))
-        # Cap the chat output — the LLM tool variant returns more.
-        rows = chain[:25]
+        if expiration is None:
+            front = min(q.expiration for q in chain)
+            chain = [q for q in chain if q.expiration == front]
+        try:
+            spot = (await self.providers.get_quote(underlying)).price
+            spot_part = f", {underlying} at {format_price(spot)}"
+        except Exception:
+            strikes = sorted(q.strike for q in chain)
+            spot = strikes[len(strikes) // 2]
+            spot_part = ""
+        # Cap the chat output, per side so puts aren't crowded out — the LLM
+        # tool variant returns more.
+        rows = []
+        for otype in ("call", "put"):
+            side = [q for q in chain if q.type == otype]
+            side.sort(key=lambda q: abs(q.strike - spot))
+            rows += sorted(side[:12], key=lambda q: q.strike)
         lines = [
-            f"⊡ {underlying} options "
+            f"⊡ {underlying} options{spot_part} "
             f"({len(rows)}/{len(chain)} shown)"
         ]
         for q in rows:
@@ -788,8 +801,8 @@ class ChainCommand(BaseCommand):
                 f"prem=${q.price:.2f}  vol={q.volume} oi={q.open_interest}"
                 f"{iv_part}"
             )
-        if len(chain) > 25:
-            lines.append(f"  …+{len(chain) - 25} more")
+        if len(chain) > len(rows):
+            lines.append(f"  …+{len(chain) - len(rows)} more")
         return CommandResult.ok("\n".join(lines))
 
 
