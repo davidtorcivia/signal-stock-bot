@@ -2,7 +2,7 @@
 Prediction commands.
 
   !predict <claim> by <when>     create
-  !predictions [@user]           list open
+  !predictions [name | me]       list open
   !resolve <id> right|wrong|unclear [reason]   manually mark
   !leaderboard                   group accuracy ranking
 
@@ -665,36 +665,46 @@ _MENTION_RE = re.compile(r"^\[@mention: (.+)\]$")
 class PredictionsCommand(BaseCommand):
     name = "predictions"
     aliases = ["preds", "mybets"]
-    description = "List open predictions for yourself or another user."
-    usage = "!predictions [@user]"
+    description = "List this chat's open predictions, or one person's."
+    usage = "!predictions [name | me]"
     help_explanation = (
-        "Shows pending predictions in this chat. With no argument, shows "
-        "your own; with `@user` or a name, shows theirs. Resolved ones "
-        "are not listed — see !leaderboard for tallies."
+        "Shows everyone's open predictions in this chat, soonest deadline "
+        "first. With a name or `@user`, shows theirs and their record so "
+        "far; `me` shows yours. For everyone's record, see !leaderboard."
     )
+    MAX_ROWS = 20
 
     def __init__(self, store: PredictionStore, name_registry=None):
         self.store = store
         self.name_registry = name_registry
 
     async def execute(self, ctx: CommandContext) -> CommandResult:
-        target_label = "Your"
-        target_hashes = [hash_phone(ctx.sender)]
-
         raw = " ".join(ctx.args).strip()
         mention = _MENTION_RE.match(raw)
         name = (mention.group(1) if mention else raw).lstrip("@").strip()
-        if name and name.lower() not in ("me", "mine"):
-            # Look among the people with predictions here, which also covers
-            # the bots and anyone without a registered name ("...4137").
-            # One person can be several rows: they have a hash per account.
-            people = [
-                (live_label(self.name_registry, r["user_hash"], r["label"]), r)
-                for r in await self.store.leaderboard(ctx.context_key(), limit=1000)
-            ]
+        if not name and ctx.command == "mybets":
+            name = "me"
+
+        open_here = await self.store.list_open(ctx.context_key())
+        if not name:
+            return self._render(
+                "Open predictions here", open_here, with_names=True, mine=True,
+            )
+
+        # Look among the people with predictions here, which also covers
+        # the bots and anyone without a registered name ("...4137").
+        # One person can be several rows: they have a hash per account.
+        people = [
+            (live_label(self.name_registry, r["user_hash"], r["label"]), r)
+            for r in await self.store.leaderboard(ctx.context_key(), limit=1000)
+        ]
+        me = hash_phone(ctx.sender)
+        if name.lower() in ("me", "mine"):
+            matches = [(label, r) for label, r in people if r["user_hash"] == me]
+        else:
             wanted = name.strip(".").lower()
             matches = [
-                (label, r["user_hash"]) for label, r in people
+                (label, r) for label, r in people
                 if wanted in (
                     label.strip(".").lower(), (r["label"] or "").strip(".").lower(),
                 )
@@ -705,34 +715,38 @@ class PredictionsCommand(BaseCommand):
                     f"No predictions here from {name}."
                     + (f" There are some from: {known}." if known else "")
                 )
-            theirs = [user_hash for _, user_hash in matches]
-            if target_hashes[0] not in theirs:
-                target_label = f"{matches[0][0]}'s"
-            target_hashes = theirs
 
-        rows = []
-        for user_hash in target_hashes:
-            rows += await self.store.list_for_user(
-                user_hash,
-                context_key=ctx.context_key(),
-                only_pending=True,
-                limit=20,
-            )
-        rows = sorted(rows, key=lambda p: p.deadline_utc)[:20]
+        theirs = {r["user_hash"] for _, r in matches}
+        mine = not matches or me in theirs
+        title = ("Your" if mine else f"{matches[0][0]}'s") + " open predictions"
+        right = sum(r["right"] for _, r in matches)
+        judged = right + sum(r["wrong"] for _, r in matches)
+        if judged:
+            title += f" ({right}/{judged} right so far)"
+        return self._render(
+            title, [p for p in open_here if p.user_hash in theirs], mine=mine,
+        )
+
+    def _render(
+        self, title: str, rows: list, *, with_names: bool = False, mine: bool,
+    ) -> CommandResult:
         if not rows:
             hint = (
-                "\n  Make one with `!predict <claim> by <date>`."
-                if target_label == "Your" else ""
+                "\n  Make one with `!predict <claim> by <date>`." if mine else ""
             )
-            return CommandResult.ok(f"{target_label} open predictions: (none){hint}")
-
-        lines = [f"{target_label} open predictions:"]
-        for p in rows:
-            remaining = _format_remaining(p.deadline_utc)
-            deadline_str = _format_deadline(p.deadline_utc)
+            return CommandResult.ok(f"{title}: (none){hint}")
+        lines = [f"{title}:"]
+        for p in rows[:self.MAX_ROWS]:
+            who = ""
+            if with_names:
+                who = f" {live_label(self.name_registry, p.user_hash, p.user_label)}:"
             lines.append(
-                f"  #{p.id} ({remaining}, due {deadline_str}) — {p.claim}"
+                f"  #{p.id}{who} {p.claim} "
+                f"({_format_remaining(p.deadline_utc)}, "
+                f"due {_format_deadline(p.deadline_utc)})"
             )
+        if len(rows) > self.MAX_ROWS:
+            lines.append(f"  …and {len(rows) - self.MAX_ROWS} due later.")
         return CommandResult.ok("\n".join(lines))
 
 
@@ -859,8 +873,9 @@ class LeaderboardCommand(BaseCommand):
     description = "Prediction accuracy ranking for this chat."
     usage = "!leaderboard"
     help_explanation = (
-        "Ranks chat members by prediction accuracy. `unclear` and "
-        "still-pending predictions don't affect the percentage."
+        "Ranks chat members by prediction accuracy, where a longer record "
+        "beats one lucky guess: 9/10 ranks above 1/1. `unclear` and "
+        "still-pending predictions don't count."
     )
 
     def __init__(self, store: PredictionStore, name_registry=None):
@@ -868,7 +883,7 @@ class LeaderboardCommand(BaseCommand):
         self.name_registry = name_registry
 
     async def execute(self, ctx: CommandContext) -> CommandResult:
-        rows = await self.store.leaderboard(ctx.context_key(), limit=20)
+        rows = await self.store.leaderboard(ctx.context_key(), limit=1000)
         scoring = [r for r in rows if (r["right"] + r["wrong"]) > 0]
         if not scoring and not any(r["pending"] for r in rows):
             return CommandResult.ok(
@@ -876,13 +891,18 @@ class LeaderboardCommand(BaseCommand):
             )
 
         lines = ["⚖ Prediction leaderboard"]
-        for i, r in enumerate(scoring, 1):
+        last_pct, out_of_order = 100, False
+        for i, r in enumerate(scoring[:20], 1):
             judged = r["right"] + r["wrong"]
             pct = int(r["accuracy"] * 100)
+            out_of_order |= pct > last_pct
+            last_pct = pct
             label = live_label(self.name_registry, r["user_hash"], r["label"])
             lines.append(
                 f"  {i}. {label:<14} {r['right']}/{judged} ({pct}%)"
             )
+        if out_of_order:
+            lines.append("  Longer records count for more.")
         pending_total = sum(r["pending"] for r in rows)
         if pending_total:
             lines.append(f"\n  {pending_total} still pending.")

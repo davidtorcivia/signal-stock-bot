@@ -316,7 +316,7 @@ The `!ask` alias is editable from `/admin/llm` (default `ask`, but `!ai`, `!sigi
 | Command | Aliases | Description |
 |---------|---------|-------------|
 | `!predict <claim> by <when>` | `!bet`, `!forecast` | Log a dated prediction. Stock-shape claims auto-resolve via live price; freeform claims get LLM-judged at the deadline |
-| `!predictions [@user]` | `!preds`, `!mybets` | List open predictions (yours by default) |
+| `!predictions [name \| me]` | `!preds` | Everyone's open predictions in this chat, soonest deadline first. A name or `@user` shows theirs and their record. `!mybets` is `!predictions me` |
 | `!resolve <id> right\|wrong\|unclear [reason]` | `!verdict` | Cast a resolution vote (see [Predictions Game](#predictions-game) for the consensus rules) |
 | `!leaderboard` | `!lb`, `!scores` | Per-chat accuracy ranking |
 
@@ -614,7 +614,7 @@ A polymarket-style on-chat prediction registry: anyone can log a dated claim, th
 
 ### Leaderboard
 
-`!leaderboard` ranks chat members by accuracy on resolved (`right` + `wrong`) predictions. `unclear` and `expired` rows don't count. Sigil shows up on the leaderboard as its own row when it stakes via `predict_self`. The web view at `/admin/predictions` adds aggregate counters, per-context leaderboards, upcoming deadlines, and per-row admin actions (resolve-now via Sigil, override verdict + note, revert to pending).
+`!leaderboard` ranks chat members by accuracy on resolved (`right` + `wrong`) predictions, counting two extra misses for everyone, so a single lucky 1/1 ranks below 5/10. The percentage shown is the real one. `unclear` and `expired` rows don't count. Sigil shows up on the leaderboard as its own row when it stakes via `predict_self`. The web view at `/admin/predictions` adds aggregate counters, per-context leaderboards, upcoming deadlines, and per-row admin actions (resolve-now via Sigil, override verdict + note, revert to pending).
 
 ---
 

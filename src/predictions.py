@@ -250,28 +250,14 @@ class PredictionStore:
                 row = await cur.fetchone()
         return self._row_to_pred(row) if row else None
 
-    async def list_for_user(
-        self,
-        user_hash: str,
-        *,
-        context_key: Optional[str] = None,
-        only_pending: bool = True,
-        limit: int = 50,
-    ) -> list[Prediction]:
-        await self._ensure_initialized()
-        clauses = ["user_hash = ?"]
-        params: list = [user_hash]
-        if context_key is not None:
-            clauses.append("context_key = ?")
-            params.append(context_key)
-        if only_pending:
-            clauses.append("status = 'pending'")
-        where = " AND ".join(clauses)
-        async with aiosqlite.connect(self.db_path) as db:
+    async def list_open(self, context_key: str) -> list[Prediction]:
+        """Every pending prediction in one chat, soonest deadline first."""
+        async with db_session(self) as db:
             async with db.execute(
-                f"SELECT {self._COLS} FROM predictions WHERE {where} "
-                f"ORDER BY deadline_utc ASC LIMIT ?",
-                (*params, limit),
+                f"SELECT {self._COLS} FROM predictions "
+                f"WHERE context_key = ? AND status = 'pending' "
+                f"ORDER BY deadline_utc, id",
+                (context_key,),
             ) as cur:
                 rows = await cur.fetchall()
         return [self._row_to_pred(r) for r in rows]
@@ -586,6 +572,10 @@ class PredictionStore:
     ) -> list[dict]:
         """Per-user accuracy in this chat. Excludes 'unclear' and 'expired'.
 
+        Ranked as if everyone had two more wrong, so one lucky guess (1/1)
+        lands below 5/10 but above anyone who has never been right. People
+        with nothing judged yet come last.
+
         The `label` field is a *fallback* — the most recent stored label
         for that user. Callers should prefer resolving from the live
         NameRegistry so renamed users show their current name.
@@ -602,8 +592,9 @@ class PredictionStore:
                    FROM predictions p
                    WHERE context_key = ?
                    GROUP BY user_hash
-                   ORDER BY rights * 1.0 / (rights + wrongs + 0.001) DESC,
-                            rights DESC""",
+                   ORDER BY rights + wrongs = 0,
+                            rights * 1.0 / (rights + wrongs + 2) DESC,
+                            rights DESC, wrongs""",
                 (context_key,),
             ) as cur:
                 rows = await cur.fetchall()

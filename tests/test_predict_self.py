@@ -19,6 +19,7 @@ from src.commands.predict_command import (
     PREDICT_FOR_TOOL,
     PREDICT_SELF_TOOL,
     PREDICT_UPDATE_TOOL,
+    LeaderboardCommand,
     PredictionsCommand,
     _deadline_is_future_day,
     _format_deadline,
@@ -857,9 +858,10 @@ async def test_predictions_shows_the_person_you_name(store, tmp_path):
         assert "tay here" not in text and "elsewhere" not in text
     assert "nameless here" in (await ask("...4137")).text
     assert "bot here" in (await ask("@Sigil")).text
-    for typed in ("", "me", "@Tay"):
+    for typed in ("me", "@Tay"):
         text = (await ask(typed)).text
         assert "Your open predictions" in text and "tay here" in text
+        assert "dave here" not in text
 
     unknown = await ask("@Zed")
     assert not unknown.success
@@ -905,3 +907,75 @@ async def test_update_tool_still_refuses_another_members_prediction(tmp_path):
         {"id": 1, "claim": "SPY below $710 by 2099-12-31"}, ctx,
     )
     assert "different chat member" in reply
+
+
+# ---------- !predictions for the whole chat, and the ranking -----------------
+
+async def _predict(store, who, claim="x", *, days=5, verdict=None, group="g1"):
+    pred_id = await store.create(
+        user_hash=hash_phone(who), user_label=who, group_id=group,
+        context_key=f"group:{group}", claim=claim,
+        deadline_utc=time.time() + 86400 * days,
+    )
+    if verdict:
+        await store.force_set_verdict(pred_id, verdict=verdict)
+    return pred_id
+
+
+async def _run(cls, store, text="", *, sender="Tay", command=None):
+    return (await cls(store).execute(CommandContext(
+        sender=sender, group_id="g1", raw_message="", args=text.split(),
+        command=command or cls.name,
+    ))).text
+
+
+async def test_predictions_alone_lists_the_whole_chat_soonest_first(store):
+    empty = await _run(PredictionsCommand, store)
+    assert "(none)" in empty and "!predict" in empty
+
+    later = await _predict(store, "Dave", "dave later", days=9)
+    sooner = await _predict(store, "Tay", "tay sooner", days=2)
+    await _predict(store, "Dave", "already settled", verdict="right")
+    await _predict(store, "Dave", "another chat", group="g2")
+    lines = (await _run(PredictionsCommand, store)).splitlines()
+    assert lines[1].startswith(f"  #{sooner} Tay: tay sooner (2d, due ")
+    assert lines[2].startswith(f"  #{later} Dave: dave later (9d, due ")
+    assert len(lines) == 3
+
+    assert "dave" not in await _run(PredictionsCommand, store, command="mybets")
+
+    for _ in range(20):
+        await _predict(store, "Dave", days=20)
+    lines = (await _run(PredictionsCommand, store)).splitlines()
+    assert len(lines) == 22 and "2 due later" in lines[-1]
+
+
+async def test_naming_someone_also_shows_their_record(store):
+    for verdict in ("right", "right", "wrong", "unclear"):
+        await _predict(store, "Dave", verdict=verdict)
+    assert "Dave's open predictions (2/3 right so far): (none)" in (
+        await _run(PredictionsCommand, store, "Dave"))
+    await _predict(store, "Dave", "still open")
+    text = await _run(PredictionsCommand, store, "me", sender="Dave")
+    assert "Your open predictions (2/3 right so far):" in text and "still open" in text
+    assert "(none)" in await _run(PredictionsCommand, store, "me")
+
+
+async def test_one_lucky_guess_does_not_top_the_leaderboard(store):
+    records = {
+        "Never": (0, 1), "Lucky": (1, 0), "Coin": (5, 5), "Good": (9, 1), "Rare": (1, 4),
+    }
+    for who, (right, wrong) in records.items():
+        for verdict in ["right"] * right + ["wrong"] * wrong:
+            await _predict(store, who, verdict=verdict)
+    # Nobody waiting on a first result takes a scored person's place
+    for n in range(20):
+        await _predict(store, f"New{n}")
+
+    rows = await store.leaderboard("group:g1", limit=5)
+    assert [r["label"] for r in rows] == ["Good", "Coin", "Lucky", "Rare", "Never"]
+
+    text = await _run(LeaderboardCommand, store)
+    assert "1/1 (100%)" in text  # the real percentage
+    assert "Longer records count for more" in text
+    assert "20 still pending" in text
