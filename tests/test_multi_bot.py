@@ -198,10 +198,10 @@ async def test_history_filters_assistant_by_bot(tmp_path):
         db_path=str(tmp_path / "h.db"), turns_per_user=50,
     )
     # Sigil asked + answered.
-    await h.append(CTX, "user", "first question", bot_id=1)
+    await h.append(CTX, "user", "first question", sender_tail="0001", bot_id=1)
     await h.append(CTX, "assistant", "sigil's first reply", bot_id=1)
     # Artaud asked + answered.
-    await h.append(CTX, "user", "second question", bot_id=2)
+    await h.append(CTX, "user", "second question", sender_tail="0001", bot_id=2)
     await h.append(CTX, "assistant", "artaud's reply", bot_id=2)
 
     sigil_view = await h.load(CTX, bot_id=1)

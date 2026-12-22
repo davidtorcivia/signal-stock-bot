@@ -34,6 +34,14 @@ DEFAULT_RETENTION_DAYS = 7
 DEFAULT_RETRIEVAL_ROWS = 200
 
 
+# The rows one bot sees: what people said, plus its own turns. A user turn
+# without a person is a scheduler's note to one bot, about its own trades.
+_BOT_SCOPE = (
+    "((role = 'user' AND (user_hash IS NOT NULL OR sender_tail IS NOT NULL)) "
+    "OR bot_id = ? OR bot_id IS NULL)"
+)
+
+
 def _retrieval_tokens(text: str) -> set[str]:
     """Words worth matching on. "$DAL" and "DAL" are the same word, and the
     cashtag keeps tickers that look like nothing: $F, $NOW, $ON."""
@@ -149,7 +157,8 @@ class ConversationHistory:
                     bot_id INTEGER,
                     image_refs TEXT,
                     source_message_ts INTEGER,
-                    parent_turn_ref TEXT
+                    parent_turn_ref TEXT,
+                    room_read_at REAL
                 )
                 """
             )
@@ -192,6 +201,12 @@ class ConversationHistory:
                 await db.execute(
                     "ALTER TABLE conversation_turns "
                     "ADD COLUMN parent_turn_ref TEXT"
+                )
+            if "room_read_at" not in cols:
+                # On a scheduled post: when the newest group message it had
+                # seen was logged.
+                await db.execute(
+                    "ALTER TABLE conversation_turns ADD COLUMN room_read_at REAL"
                 )
             await db.execute(
                 "CREATE INDEX IF NOT EXISTS idx_conv_ctx_time "
@@ -405,7 +420,7 @@ class ConversationHistory:
                 cursor = await db.execute(
                     "SELECT MAX(id) FROM conversation_turns "
                     "WHERE context_key = ? "
-                    "  AND (role = 'user' OR bot_id = ? OR bot_id IS NULL)",
+                    f"  AND {_BOT_SCOPE}",
                     (context_key, bot_id),
                 )
             else:
@@ -428,9 +443,7 @@ class ConversationHistory:
                 params.append(floor_at)
             bot_clause = ""
             if bot_id is not None:
-                bot_clause = (
-                    " AND (role = 'user' OR bot_id = ? OR bot_id IS NULL)"
-                )
+                bot_clause = f" AND {_BOT_SCOPE}"
                 params.append(bot_id)
             cursor = await db.execute(
                 f"""SELECT id, role, content, sender_tail, user_hash,
@@ -514,9 +527,7 @@ class ConversationHistory:
                 # (bot_id IS NULL) assistant turns. Two-bot groups thus
                 # see their own conversation arc cleanly without other
                 # bots' replies polluting the assistant-role slot.
-                bot_clause = (
-                    " AND (role = 'user' OR bot_id = ? OR bot_id IS NULL)"
-                )
+                bot_clause = f" AND {_BOT_SCOPE}"
                 params.append(bot_id)
             # Per-bot selection below needs enough rows to preserve this
             # bot's older assistant replies even when another bot generated
@@ -528,7 +539,7 @@ class ConversationHistory:
             cursor = await db.execute(
                 f"""SELECT id, role, content, sender_tail, user_hash,
                           created_at, image_refs, source_message_ts,
-                          parent_turn_ref
+                          parent_turn_ref, room_read_at
                    FROM conversation_turns
                    WHERE context_key = ?{floor_clause}{bot_clause}
                    ORDER BY created_at DESC, id DESC
@@ -551,7 +562,7 @@ class ConversationHistory:
         turns: list[dict] = []
         for (
             row_id, role, content, sender_tail, user_hash, created_at,
-            image_refs_json, source_message_ts, parent_turn_ref,
+            image_refs_json, source_message_ts, parent_turn_ref, room_read_at,
         ) in reversed(rows):
             text = content
             turn_id = f"h{row_id}"
@@ -632,6 +643,7 @@ class ConversationHistory:
                     "_created_at": created_at,
                     "_source_message_ts": source_message_ts,
                     "_parent_turn_ref": parent_turn_ref,
+                    "_room_read_at": room_read_at,
                     "_sender_tail": sender_tail,
                     "_user_hash": user_hash,
                 })
@@ -672,7 +684,7 @@ class ConversationHistory:
             params.append(floor_at)
         bot_clause = ""
         if bot_id is not None:
-            bot_clause = " AND (role = 'user' OR bot_id = ? OR bot_id IS NULL)"
+            bot_clause = f" AND {_BOT_SCOPE}"
             params.append(bot_id)
         params.append(max(limit * 20, self._retrieval_rows() * 4))
         async with aiosqlite.connect(self.db_path) as db:
@@ -823,6 +835,7 @@ class ConversationHistory:
         bot_id: Optional[int] = None,
         source_message_ts: Optional[int] = None,
         parent_turn_ref: Optional[str] = None,
+        room_read_at: Optional[float] = None,
     ) -> int:
         """Insert one turn and prune by row-cap (per context) and age (global).
 
@@ -861,11 +874,11 @@ class ConversationHistory:
                 """INSERT INTO conversation_turns
                    (user_hash, context_key, sender_tail, role, content,
                     created_at, image_refs, bot_id, source_message_ts,
-                    parent_turn_ref)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    parent_turn_ref, room_read_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 (user_hash, context_key, sender_tail, role, content,
                  now, image_refs_json, bot_id, source_message_ts,
-                 parent_turn_ref),
+                 parent_turn_ref, room_read_at),
             )
             inserted_id = int(cursor.lastrowid)
             # Age-based purge (whole table)

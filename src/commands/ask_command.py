@@ -726,12 +726,7 @@ class AskCommand(BaseCommand):
                 "role": turn.get("role"),
                 "raw_content": turn.get("_raw_content") or "",
                 "created_at": turn.get("_created_at"),
-                # On an answer it marks how far a scheduled post had read,
-                # not which message this is.
-                "source_message_ts": (
-                    turn.get("_source_message_ts")
-                    if turn.get("role") == "user" else None
-                ),
+                "source_message_ts": turn.get("_source_message_ts"),
                 "sender_tail": turn.get("_sender_tail"),
                 "sender": None,
                 "bot_id": None,
@@ -822,9 +817,7 @@ class AskCommand(BaseCommand):
             )
         if not msgs:
             return "", []
-        ctx.seen_message_ts = next(
-            (m["message_ts"] for m in reversed(msgs) if m.get("message_ts")), None,
-        )
+        ctx.room_read_at = msgs[-1].get("created_at")
 
         # Ambient context is a delta, not a rolling replay. Once this bot has
         # answered, chatter older than the question it answered has already
@@ -845,9 +838,6 @@ class AskCommand(BaseCommand):
             ),
             None,
         )
-        if answered_ts is None and last_reply is not None:
-            # A scheduled post answers nobody; its own row says how far it read.
-            answered_ts = last_reply.get("_source_message_ts")
         answered_at = next(
             (
                 i for i, msg in enumerate(msgs)
@@ -858,7 +848,11 @@ class AskCommand(BaseCommand):
         )
         # Rows from before source timestamps were stored, or a question that
         # has scrolled out of the window: fall back to the write time.
-        history_cutoff = last_reply.get("_created_at") if last_reply else None
+        # A scheduled post answers nobody; its row says how far it had read.
+        history_cutoff = (
+            last_reply.get("_room_read_at") or last_reply.get("_created_at")
+            if last_reply else None
+        )
         if answered_at is not None:
             msgs = msgs[answered_at + 1:]
         elif history_cutoff is not None:
@@ -4246,8 +4240,8 @@ class AskCommand(BaseCommand):
                         user_hash=user_hash, sender_tail=sender_tail,
                         turns_per_user=live_turns,
                         bot_id=bot_id_for_turn,
-                        source_message_ts=(
-                            ctx.seen_message_ts if ctx.history_text else None
+                        room_read_at=(
+                            ctx.room_read_at if ctx.history_text else None
                         ),
                         parent_turn_ref=current_user_turn_ref,
                     )

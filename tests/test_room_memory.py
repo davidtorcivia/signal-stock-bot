@@ -300,13 +300,15 @@ async def test_what_was_said_during_a_scheduled_post_reaches_the_next_answer(roo
     assert "morning all" not in prompt
 
 
-async def test_quoting_a_person_never_points_at_a_scheduled_post(room):
-    stamp = await room.says(ROB, "morning all")
-    await room.ask.execute(scheduled(room))
-    prior = await room.history.load(f"group:{room.GROUP}", include_internal=True)
-    assert prior[-1]["_source_message_ts"] == stamp
-    candidates = room.ask._history_turn_candidates(prior)
-    assert {c["source_message_ts"] for c in candidates} == {None}
+async def test_posts_already_seen_are_not_shown_to_every_scheduled_run(room):
+    await room.says(ROB, "have a good weekend")
+    for day in ("Sat", "Sun", "Mon"):
+        await room.ask.record_post(room.GROUP, f"{day} tarot", 1)
+        await room.ask.execute(scheduled(room))
+    prompt = room.llm.prompt()
+    assert "Mon tarot" in prompt and "Sat tarot" not in prompt
+    await room.asks(DAVE, "thoughts?")
+    assert "tarot" not in room.llm.prompt()
 
 
 async def test_why_an_order_failed_stays_in_the_conversation(room):
@@ -317,10 +319,11 @@ async def test_why_an_order_failed_stays_in_the_conversation(room):
         context_registry=SimpleNamespace(
             get_by_key=AsyncMock(return_value=room.policy),
         ),
+        bot_registry=SimpleNamespace(get_sync=lambda bot_id: room.bot),
     )
     room.policy.allows_command = lambda name: True
     room.llm.replies = ["My Apple bid got rejected."]
-    await worker._fire_bot_reaction(f"group:{room.GROUP}", [SimpleNamespace(
+    await worker._fire_bot_reaction(f"group:{room.GROUP}@bot:1", [SimpleNamespace(
         id=1, status="failed", kind="limit", side="buy", ticker="AAPL",
         trigger_price=240.0, fill_note="Insufficient cash", reason="cheap",
     )])
@@ -328,6 +331,15 @@ async def test_why_an_order_failed_stays_in_the_conversation(room):
     prompt = room.llm.prompt()
     assert "Executor said: Insufficient cash" in prompt
     assert "This is your moment" not in prompt
+
+    # Another bot in the group must not take the order for its own.
+    room.bot = Bot(id=2, slug="artaud", display_name="Artaud")
+    for question in ("a poem please", "did your order for Apple fill?"):
+        await room.asks(MAYA, question)
+        assert "resting orders" not in room.llm.prompt()
+    assert "a poem please" in room.llm.prompt()
+    turns = await room.history.turns_to_summarize(f"group:{room.GROUP}", 0, 0, bot_id=2)
+    assert not any("resting orders" in t["content"] for t in turns)
 
 
 # --- where posts are recorded ---------------------------------------------------
