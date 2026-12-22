@@ -93,6 +93,7 @@ def test_wrap_xml_strips_inner_whitespace():
 def test_bot_tool_args_description_does_not_advertise_other_tools():
     cmd = SimpleNamespace(
         name="economy", description="Get economic data", usage="!eco CPI",
+        tool_description="",
     )
     schema = BotCommandTools._tool_schema(cmd)
     rendered = str(schema)

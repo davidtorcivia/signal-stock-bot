@@ -306,9 +306,9 @@ Help text explains:
 | Command | Aliases | Description |
 |---------|---------|-------------|
 | `!ask <question>` | `!a` | Send a question to the configured LLM with bot + MCP tools available |
+| `!ask reset` | — | Clear conversation history for the current chat |
 | `!help [topic \| command \| question]` | `!h`, `!?` | A few things to try. `!help games` lists a topic, `!help all` lists everything this chat allows, `!help chart` explains one command |
 | `!name [name]` | `!callme` | Choose what the bot calls you, in every chat. "Call me Dave" works too. A name someone else has is refused, because two people sharing a name share memories |
-| `!ask reset` | — | Clear conversation history for the current chat |
 
 The `!ask` alias is editable from `/admin/llm` (default `ask`, but `!ai`, `!sigil`, etc. all work the same). See [LLM Integration](#llm-integration).
 
