@@ -722,6 +722,19 @@ def test_new_bot_error_creates_nothing_and_the_retry_works(admin_app, registry):
     assert "already exists" in resp.get_data(as_text=True)
 
 
+def test_adding_a_chat_that_already_has_a_context_says_so(admin_app, monkeypatch):
+    app, _ = admin_app
+    # The page links to the MCP page, which this app doesn't mount.
+    monkeypatch.setattr(app, "handle_url_build_error", lambda *a: "#")
+    c = _auth_client(app)
+    data = {"csrf_token": "TOKEN", "kind": "group", "key": "g1", "label": "Stocks"}
+    assert c.post("/admin/contexts/new", data=data).status_code == 302
+    resp = c.post("/admin/contexts/new", data={**data, "label": "Typed again"})
+    assert resp.status_code == 200
+    body = resp.get_data(as_text=True)
+    assert "already has a context" in body and "Typed again" in body
+
+
 def test_test_connection_rejects_bad_role(admin_app, registry):
     app, _ = admin_app
     sigil = registry.get_by_slug_sync(SIGIL_SLUG)

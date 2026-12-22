@@ -1831,6 +1831,9 @@ def _register_context_routes(
                     return redirect(url_for("admin.context_list"))
                 except ValueError as e:
                     error = str(e)
+                except sqlite3.IntegrityError:
+                    error = ("This chat already has a context (groups are added on their "
+                             "first message). Open it from the Contexts page to edit it.")
             values = _form_to_values(request.form)
 
         all_commands, all_servers = _available_commands_and_servers(dispatcher, mcp_registry, loop)
