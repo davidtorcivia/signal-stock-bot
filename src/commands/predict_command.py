@@ -641,6 +641,24 @@ class PredictCommand(BaseCommand):
         )
 
 
+def _live_label(name_registry, user_hash: str, fallback: str) -> str:
+    """Prefer the registry's current name over the stored label.
+
+    Stored labels freeze at prediction-creation time; if a user
+    registers a name (or changes it) afterwards, lists should reflect
+    that without having to resolve every old row.
+    """
+    if name_registry is not None:
+        cached = name_registry._cache.get(user_hash)
+        if cached:
+            return cached
+    return fallback or "(unknown)"
+
+
+# How the signal handler writes a tapped @mention into the text.
+_MENTION_RE = re.compile(r"^\[@mention: (.+)\]$")
+
+
 class PredictionsCommand(BaseCommand):
     name = "predictions"
     aliases = ["preds", "mybets"]
@@ -657,22 +675,53 @@ class PredictionsCommand(BaseCommand):
         self.name_registry = name_registry
 
     async def execute(self, ctx: CommandContext) -> CommandResult:
-        # For now: only the caller's own list. Cross-user lookup needs a
-        # name→hash map, which the registry doesn't expose; punt on that.
         target_label = "Your"
-        target_hash = hash_phone(ctx.sender)
+        target_hashes = [hash_phone(ctx.sender)]
 
-        rows = await self.store.list_for_user(
-            target_hash,
-            context_key=ctx.context_key(),
-            only_pending=True,
-            limit=20,
-        )
-        if not rows:
-            return CommandResult.ok(
-                f"{target_label} open predictions: (none)\n"
-                f"  Make one with `!predict <claim> by <date>`."
+        raw = " ".join(ctx.args).strip()
+        mention = _MENTION_RE.match(raw)
+        name = (mention.group(1) if mention else raw).lstrip("@").strip()
+        if name and name.lower() not in ("me", "mine"):
+            # Look among the people with predictions here, which also covers
+            # the bots and anyone without a registered name ("...4137").
+            # One person can be several rows: they have a hash per account.
+            people = [
+                (_live_label(self.name_registry, r["user_hash"], r["label"]), r)
+                for r in await self.store.leaderboard(ctx.context_key(), limit=1000)
+            ]
+            wanted = name.strip(".").lower()
+            matches = [
+                (label, r["user_hash"]) for label, r in people
+                if wanted in (
+                    label.strip(".").lower(), (r["label"] or "").strip(".").lower(),
+                )
+            ]
+            if not matches:
+                known = ", ".join(sorted({label for label, _ in people}))
+                return CommandResult.error(
+                    f"No predictions here from {name}."
+                    + (f" There are some from: {known}." if known else "")
+                )
+            theirs = [user_hash for _, user_hash in matches]
+            if target_hashes[0] not in theirs:
+                target_label = f"{matches[0][0]}'s"
+            target_hashes = theirs
+
+        rows = []
+        for user_hash in target_hashes:
+            rows += await self.store.list_for_user(
+                user_hash,
+                context_key=ctx.context_key(),
+                only_pending=True,
+                limit=20,
             )
+        rows = sorted(rows, key=lambda p: p.deadline_utc)[:20]
+        if not rows:
+            hint = (
+                "\n  Make one with `!predict <claim> by <date>`."
+                if target_label == "Your" else ""
+            )
+            return CommandResult.ok(f"{target_label} open predictions: (none){hint}")
 
         lines = [f"{target_label} open predictions:"]
         for p in rows:
@@ -813,19 +862,6 @@ class LeaderboardCommand(BaseCommand):
         self.store = store
         self.name_registry = name_registry
 
-    def _live_label(self, user_hash: str, fallback: str) -> str:
-        """Prefer the registry's current name over the stored label.
-
-        Stored labels freeze at prediction-creation time; if a user
-        registers a name (or changes it) afterwards, the leaderboard
-        should reflect that without having to resolve every old row.
-        """
-        if self.name_registry is not None:
-            cached = self.name_registry._cache.get(user_hash)
-            if cached:
-                return cached
-        return fallback or "(unknown)"
-
     async def execute(self, ctx: CommandContext) -> CommandResult:
         rows = await self.store.leaderboard(ctx.context_key(), limit=20)
         scoring = [r for r in rows if (r["right"] + r["wrong"]) > 0]
@@ -838,7 +874,7 @@ class LeaderboardCommand(BaseCommand):
         for i, r in enumerate(scoring, 1):
             judged = r["right"] + r["wrong"]
             pct = int(r["accuracy"] * 100)
-            label = self._live_label(r["user_hash"], r["label"])
+            label = _live_label(self.name_registry, r["user_hash"], r["label"])
             lines.append(
                 f"  {i}. {label:<14} {r['right']}/{judged} ({pct}%)"
             )

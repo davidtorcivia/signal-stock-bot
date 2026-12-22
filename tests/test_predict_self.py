@@ -12,10 +12,12 @@ import time
 
 import pytest
 
+from src.commands.base import CommandContext
 from src.commands.predict_command import (
     PREDICT_FOR_TOOL,
     PREDICT_SELF_TOOL,
     PREDICT_UPDATE_TOOL,
+    PredictionsCommand,
     _deadline_is_future_day,
     _format_deadline,
     _has_explicit_future_year,
@@ -816,3 +818,47 @@ async def test_bot_and_human_predictions_are_separate_rows(store):
     hashes = {r["user_hash"] for r in rows}
     assert bot_hash in hashes
     assert human_hash in hashes
+
+
+# ---------- !predictions @user -----------------------------------------------
+
+@pytest.mark.asyncio
+async def test_predictions_shows_the_person_you_name(store, tmp_path):
+    from src.users import NameRegistry
+    dave, tay, new = "+15550001111", "+15550002222", "+15550004137"
+    names = NameRegistry(str(tmp_path / "names.db"))
+    await names.set_name("Dave", phone=dave)
+
+    async def make(user_hash, label, claim, group="g1"):
+        await store.create(
+            user_hash=user_hash, user_label=label, group_id=group,
+            context_key=f"group:{group}", claim=claim,
+            deadline_utc=time.time() + 86400 * 5,
+        )
+
+    await make(hash_phone(dave), "...1111", "dave here")
+    await make(hash_phone(dave), "...1111", "dave elsewhere", group="g2")
+    await make(hash_phone(tay), "Tay", "tay here")
+    await make(hash_phone(new), "...4137", "nameless here")
+    await make(hash_phone(f"{BOT_SENDER}:1"), "Sigil", "bot here")
+
+    async def ask(text):
+        return await PredictionsCommand(store, name_registry=names).execute(CommandContext(
+            sender=tay, group_id="g1", raw_message=f"!predictions {text}",
+            command="predictions", args=text.split(),
+        ))
+
+    for typed in ("@Dave", "dave", "[@mention: Dave]"):
+        text = (await ask(typed)).text
+        assert "Dave's open predictions" in text
+        assert "dave here" in text
+        assert "tay here" not in text and "elsewhere" not in text
+    assert "nameless here" in (await ask("...4137")).text
+    assert "bot here" in (await ask("@Sigil")).text
+    for typed in ("", "me", "@Tay"):
+        text = (await ask(typed)).text
+        assert "Your open predictions" in text and "tay here" in text
+
+    unknown = await ask("@Zed")
+    assert not unknown.success
+    assert "Zed" in unknown.text and "Dave" in unknown.text
