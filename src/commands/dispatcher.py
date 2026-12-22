@@ -111,6 +111,10 @@ SYMBOL_MENTION_PATTERN = re.compile(r'\$([A-Z]{1,5}(?:[-\.][A-Z]{1,5})?)', re.IG
 # Pattern for "corn" easter egg (Bitcoin insider joke) - whole word only
 CORN_PATTERN = re.compile(r'\bcorn\b', re.IGNORECASE)
 
+# Commands whose argument is prose: everything after them is theirs, even a
+# "!word" that would otherwise start the next command in a chain.
+FREE_TEXT_COMMANDS = frozenset({"ask", "predict"})
+
 
 class CommandDispatcher:
     """
@@ -231,6 +235,28 @@ class CommandDispatcher:
         
         return command, args
     
+    def _split_chain(self, message: str) -> list[str]:
+        """Split "!price AAPL !news AAPL" into one string per command.
+
+        A new command starts only where whitespace is followed by the prefix
+        and a word, so the "!" in "wait! what" stays part of the text.
+        """
+        message = message.strip()
+        starts = [0] + [
+            m.end() for m in re.finditer(
+                rf'\s+(?={re.escape(self.prefix)}\w)', message,
+            )
+        ]
+        parts = []
+        for start, end in zip(starts, starts[1:] + [len(message)]):
+            parsed = self.parse_message(message[start:end])
+            handler = self.commands.get(parsed[0]) if parsed else None
+            if handler is not None and handler.name in FREE_TEXT_COMMANDS:
+                parts.append(message[start:])
+                break
+            parts.append(message[start:end].strip())
+        return parts
+
     def extract_inline_symbols(self, text: str) -> list[str]:
         """
         Extract $SYMBOL mentions from natural text.
@@ -480,8 +506,8 @@ class CommandDispatcher:
         
         # Check for command chaining (multiple commands in one message)
         if message.count(self.prefix) > 1 and message.strip().startswith(self.prefix):
-            commands = [f"{self.prefix}{cmd.strip()}" for cmd in message.split(self.prefix) if cmd.strip()]
-            
+            commands = self._split_chain(message)
+
             if len(commands) > 1:
                 results = []
                 for cmd_str in commands:
@@ -489,7 +515,7 @@ class CommandDispatcher:
                     if parsed:
                         command, args = parsed
                         result = await self._execute_command(
-                            command, args, sender, message, group_id, policy,
+                            command, args, sender, cmd_str, group_id, policy,
                             quote_text=quote_text, quote_author=quote_author,
                             quote_timestamp=quote_timestamp,
                             message_timestamp=target_timestamp,

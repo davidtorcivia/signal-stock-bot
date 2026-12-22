@@ -15,6 +15,7 @@ from src.commands import (
     MarketCommand,
     HelpCommand,
 )
+from src.commands.base import BaseCommand, CommandResult
 from src.providers import HistoricalBar, Quote, Fundamentals, SymbolNotFoundError
 
 
@@ -398,3 +399,67 @@ class TestChartCaption:
             ))
         assert result.success
         assert expected in result.text
+
+
+class _Recorder(BaseCommand):
+    """A command that records its context and answers with its own name."""
+    description = usage = ""
+
+    def __init__(self, name, seen, result=None):
+        self.name = name
+        self.seen = seen
+        self.result = result
+
+    async def execute(self, ctx):
+        self.seen.append((self.name, ctx.raw_message, ctx.args))
+        return self.result or CommandResult.ok(self.name)
+
+
+class TestCommandChaining:
+    @pytest.fixture
+    def seen(self):
+        return []
+
+    @pytest.fixture
+    def chain(self, seen):
+        d = CommandDispatcher()
+        for name in ("ask", "price", "news", "tldr", "tip"):
+            d.register(_Recorder(name, seen))
+        d.commands["sigil"] = d.commands["ask"]  # live ask_command_name alias
+        return d
+
+    @pytest.mark.parametrize("message", [
+        "!ask hey there! how are you holding up today?",
+        "!ask should I sell! news says buy",
+        "!ask what does !price do",
+        "!sigil wow! news !news AAPL",
+        "!tip 5 nice trade! price it in",
+    ])
+    async def test_exclamation_mark_in_text_is_not_a_new_command(
+        self, chain, seen, message,
+    ):
+        result = await chain.dispatch(sender="u", message=message)
+        assert len(seen) == 1
+        assert seen[0][1] == message
+        assert seen[0][2] == message.split()[1:]
+        assert "Unknown command" not in result.text
+
+    @pytest.mark.parametrize("sep", [" ", "\n"])
+    async def test_chained_commands_each_run(self, chain, seen, sep):
+        await chain.dispatch(
+            sender="u", message=sep.join(["!price AAPL", "!tldr AAPL", "!news AAPL"]),
+        )
+        assert [(n, a) for n, _, a in seen] == [
+            ("price", ["AAPL"]), ("tldr", ["AAPL"]), ("news", ["AAPL"]),
+        ]
+
+    async def test_ask_at_the_end_of_a_chain_gets_only_its_own_text(self, chain, seen):
+        await chain.dispatch(sender="u", message="!price AAPL !ask what does !news do")
+        assert seen == [
+            ("price", "!price AAPL", ["AAPL"]),
+            ("ask", "!ask what does !news do", ["what", "does", "!news", "do"]),
+        ]
+
+    async def test_typo_in_a_chain_still_gets_a_suggestion(self, chain):
+        result = await chain.dispatch(sender="u", message="!price AAPL !newz AAPL")
+        assert "Did you mean: !news" in result.text
