@@ -126,8 +126,9 @@ class MassiveProvider(BaseProvider):
         change = change or 0.0
         change_percent = change_percent or 0.0
 
-        ts_ns = last_trade.get("t") or 0
-        timestamp = datetime.fromtimestamp(ts_ns / 1e9) if ts_ns else datetime.now()
+        # Nanoseconds for stocks, milliseconds for crypto.
+        traded = (last_trade.get("t") or 0) / (1e3 if is_crypto else 1e9)
+        timestamp = datetime.fromtimestamp(traded) if traded else datetime.now()
 
         return Quote(
             symbol=ticker,
@@ -142,8 +143,8 @@ class MassiveProvider(BaseProvider):
             low=day.get("l"),
             prev_close=prev_close or None,
             market_time=(
-                datetime.fromtimestamp(ts_ns / 1e9, tz=timezone.utc)
-                if ts_ns and last_trade.get("p") else None
+                datetime.fromtimestamp(traded, tz=timezone.utc)
+                if traded and last_trade.get("p") else None
             ),
         )
 

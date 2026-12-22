@@ -101,6 +101,24 @@ async def test_answer_beside_a_note_survives_a_failed_next_round(note_room):
     assert (await room.asks(DAVE, "I moved to Denver")).text == "Denver suits you."
 
 
+JOURNAL = ("portfolio_journal_append", {"text": "x"})
+
+
+@pytest.mark.parametrize("last", ["", LLMError("503")])
+async def test_a_journal_line_does_not_stand_in_for_a_trade(note_room, last):
+    room = note_room(
+        ("", [("portfolio_buy", {})]), ("Logging my thesis.", [JOURNAL]), last,
+    )
+    text = (await room.asks(DAVE, "buy 10 NVDA")).text
+    assert "Done, but I couldn't write it up" in text
+    assert "Logging my thesis" not in text
+
+
+async def test_a_scheduled_run_that_fails_after_a_note_counts_as_failed(note_room):
+    room = note_room(("Noting this fill.", [JOURNAL]), LLMError("503"))
+    assert not (await room.asks(DAVE, "x", automation_source="order")).success
+
+
 async def test_a_later_answer_still_wins(note_room):
     room = note_room(("Denver suits you.", [REMEMBER]), "Welcome to Denver!")
     assert (await room.asks(DAVE, "I moved to Denver")).text == "Welcome to Denver!"
@@ -257,6 +275,25 @@ async def test_recall_brings_the_question_when_the_answer_matches(tmp_path):
     await exchange(history, "why did it drop?", "Delta cut guidance on fuel.")
     found = await history.retrieve_relevant("group:x", "fuel guidance", limit=4)
     assert [t["role"] for t in found] == ["user", "assistant"]
+
+
+@pytest.mark.parametrize("ticker", ["$F", "$NOW", "$ON"])
+async def test_recall_keeps_tickers_that_look_like_nothing(tmp_path, ticker):
+    history = ConversationHistory(str(tmp_path / "h.db"))
+    await exchange(history, f"thoughts on {ticker}?", "Overpriced.")
+    found = await history.retrieve_relevant("group:x", f"still keen on {ticker}?")
+    assert [t["content"] for t in found][1:] == ["Overpriced."]
+
+
+async def test_a_long_answer_does_not_bury_its_question(tmp_path):
+    history = ConversationHistory(str(tmp_path / "h.db"))
+    essay = " ".join(f"reason{i}" for i in range(70))
+    await exchange(history, "what's your target on DAL?", essay)
+    for other in ("NVDA", "AAPL", "MSFT"):
+        await exchange(history, f"{other} target?", "Higher.")
+    found = await history.retrieve_relevant("group:x", "what was your target on DAL?")
+    assert found[0]["content"] == "what's your target on DAL?"
+    assert found[1]["content"] == essay
 
 
 async def test_recall_never_returns_more_rows_than_asked(tmp_path):

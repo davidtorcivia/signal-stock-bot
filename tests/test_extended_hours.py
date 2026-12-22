@@ -8,9 +8,10 @@ import pytest
 
 from src.commands import stock_commands
 from src.commands.base import CommandContext
-from src.commands.stock_commands import ET, PriceCommand, QuoteCommand
+from src.commands.stock_commands import ET, ChartCommand, PriceCommand, QuoteCommand
 from src.providers import yahoo
-from src.providers.base import Quote
+from src.providers.base import HistoricalBar, Quote
+from src.providers.massive import MassiveProvider
 
 
 # Friday 19 December 2025, 4:00 PM ET
@@ -145,6 +146,34 @@ async def test_several_symbols_each_get_their_own_note(at):
     assert "After hours: $162.00 (-10.00%)" in nvda
     assert "hours" not in btc
     assert "checked 6:00 PM ET" in footer
+
+
+async def test_a_chart_caption_carries_the_move(at):
+    at(CLOSE + timedelta(hours=2))
+    bar = HistoricalBar(CLOSE, 170.0, 181.0, 169.0, 180.0, 10)
+    providers = SimpleNamespace(
+        get_historical=AsyncMock(return_value=[bar] * 30),
+        get_quote=AsyncMock(return_value=quote(
+            market_time=CLOSE, market_state="post",
+            extended_price=162.0, extended_label="After hours",
+        )),
+    )
+    command = ChartCommand(providers)
+    command._generator = SimpleNamespace(generate=lambda *a, **k: "png")
+    result = await command.execute(CommandContext(
+        sender="+1", group_id="g", raw_message="", command="chart", args=["NVDA"],
+    ))
+    assert result.text.endswith("as of 4:00 PM ET\nAfter hours: $162.00 (-10.00%)")
+
+
+@pytest.mark.parametrize("symbol,unit", [("NVDA", 1e9), ("BTC-USD", 1e3)])
+async def test_polygon_trade_times_use_each_markets_unit(monkeypatch, symbol, unit):
+    provider = MassiveProvider("key")
+    monkeypatch.setattr(provider, "_request", AsyncMock(return_value={"ticker": {
+        "lastTrade": {"p": 5.0, "t": int(CLOSE.timestamp() * unit)},
+        "prevDay": {"c": 4.0},
+    }}))
+    assert (await provider.get_quote(symbol)).market_time == CLOSE
 
 
 async def test_quote_carries_the_time_and_the_move_too(at):

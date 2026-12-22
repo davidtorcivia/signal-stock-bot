@@ -135,6 +135,14 @@ class CommandResult:
     dm_only: bool = False  # If True, send as DM even in group chat
     styled: bool = False   # If True, text contains markdown to be Signal-styled
     in_history: bool = False  # True when !ask already recorded this reply
+    # What to record of a reply that is only partly !ask's (a command chain)
+    note_text: Optional[str] = None
+
+    def unrecorded_text(self) -> str:
+        """The part of this reply the model hasn't got a record of."""
+        if self.note_text is not None:
+            return self.note_text
+        return self.text if self.success and not self.in_history else ""
 
     @classmethod
     def error(cls, message: str) -> "CommandResult":

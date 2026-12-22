@@ -101,16 +101,28 @@ async def test_lookup_is_bounded_and_says_so(room):
         await room.says(ROB, f"message {i} " + "x" * 900)
     text = await look(room)
     assert len(text) < 10_000
-    assert "of 60 messages" in text
+    assert "of 60 messages" in text and "Call again with skip=" in text
     assert "message 59 " in text
     assert text.index("message 58 ") < text.index("message 59 ")
     assert len((await look(room, limit=3)).splitlines()) == 4
 
 
+async def test_skip_reaches_the_messages_before_the_newest(room):
+    await room.says(MAYA, "I'm engaged!!")
+    for i in range(60):
+        await room.says(ROB, f"message {i}")
+    first = await look(room)
+    assert "engaged" not in first and "skip=40 for the 21 before these" in first
+    second = await look(room, skip=40)
+    assert "engaged" in second and "message 19" in second
+    assert "message 20" not in second and "Call again" not in second
+    assert "Only 61 messages" in await look(room, skip=100)
+
+
 @pytest.mark.parametrize("args", [
     {"hours": "soon", "limit": "lots"}, {"hours": -1, "limit": 0},
     {"hours": float("nan"), "limit": float("inf")}, {"query": "the"},
-    {"speaker": None, "query": None}, {"limit": 0.5},
+    {"speaker": None, "query": None}, {"limit": 0.5}, {"skip": "x"}, {"skip": -5},
 ])
 async def test_odd_arguments_still_answer(room, args):
     await room.says(ROB, "the usual")
@@ -218,11 +230,13 @@ async def test_an_existing_log_gains_the_column(tmp_path):
     ]
 
 
-def test_a_chain_containing_an_ask_is_not_recorded_again():
+def test_only_the_part_of_a_chain_that_ask_did_not_write_is_noted():
     merge = CommandDispatcher._merge_results
-    asked, plain = CommandResult(text="a", in_history=True), CommandResult.ok("b")
-    assert merge(None, [asked, plain]).in_history
-    assert not merge(None, [plain, plain]).in_history
+    asked = CommandResult(text="asked", in_history=True)
+    card, failed = CommandResult.ok("The Tower"), CommandResult.error("nope")
+    assert merge(None, [card, asked, failed]).unrecorded_text() == "The Tower"
+    assert merge(None, [asked]).unrecorded_text() == ""
+    assert (card.unrecorded_text(), failed.unrecorded_text()) == ("The Tower", "")
 
 
 # --- scheduled runs -----------------------------------------------------------
@@ -272,3 +286,67 @@ async def test_a_scheduled_draw_is_recorded():
     assert await worker._post_command_result(CommandResult.ok("The Tower"), oracle, "g1")
     group, text, bot_id = worker.ask.record_post.call_args.args
     assert (group, bot_id) == ("g1", 7) and "The Tower" in text
+
+
+async def test_the_public_digest_cannot_read_the_group(room):
+    from src.daily_oracle import DailyOracleWorker
+    worker = DailyOracleWorker.__new__(DailyOracleWorker)
+    seen = []
+
+    async def run(*, caller_ctx, **kwargs):
+        seen.append(caller_ctx)
+    worker.wsb_service = SimpleNamespace(run=run)
+    worker.bot_name = worker.bot_phone = "Sigil"
+    worker._resolve_bot = lambda policy: None
+    worker._deep_think_for = lambda bot: object()
+    await room.says(ROB, "between us, I got laid off")
+    await worker._produce_wsb(room.policy, room.GROUP)
+    ctx = seen[0]
+    assert room.ask.chat_log.allows(room.policy)
+    assert not room.ask.chat_log.allows(ctx.policy)
+    assert "laid off" not in await dispatch_chat_log(room.ask.chat_log, {}, ctx)
+    assert ctx.policy.allows_command("price")
+
+
+async def test_a_verdict_and_a_fallback_order_notice_are_recorded(room):
+    from src.paper_portfolio_orders import OrdersWorker
+    from src.predictions_resolver import PredictionResolver
+    sender = SimpleNamespace(send_message=AsyncMock())
+    resolver = PredictionResolver(
+        store=None, provider_manager=None, signal_handler=sender,
+        note_post=room.ask.record_post,
+    )
+    await resolver._post(SimpleNamespace(id=4, group_id=room.GROUP), "#4 is WRONG")
+    orders = OrdersWorker(
+        store=None, executor=None, signal_handler=sender, ask_command=room.ask,
+    )
+    await orders._send_to_context(f"group:{room.GROUP}@bot:1", "Filled: 10 NVDA")
+    sender.send_message.side_effect = OSError
+    await orders._send_to_context(f"group:{room.GROUP}@bot:1", "never sent")
+    rows = await room.log.recent(room.GROUP, 10)
+    assert [r["text"] for r in rows] == ["#4 is WRONG", "Filled: 10 NVDA"]
+
+
+async def test_a_group_price_alert_is_recorded(monkeypatch):
+    from src import main
+    alert = {
+        "id": 1, "symbol": "NVDA", "condition": "above", "target_value": 100,
+        "user_phone": DAVE,
+    }
+    alerts = SimpleNamespace(
+        get_all_active_alerts=AsyncMock(
+            return_value=[{**alert, "group_id": "g1"}, {**alert, "group_id": None}],
+        ),
+        trigger_alert=AsyncMock(),
+    )
+    quotes = SimpleNamespace(get_quote=AsyncMock(
+        return_value=SimpleNamespace(price=200.0, change_percent=1.0),
+    ))
+    note = AsyncMock()
+    monkeypatch.setattr(main.asyncio, "sleep", AsyncMock(side_effect=main.asyncio.CancelledError))
+    with pytest.raises(main.asyncio.CancelledError):
+        await main._alert_worker(
+            alerts, quotes, SimpleNamespace(send_message=AsyncMock()), note,
+        )
+    note.assert_awaited_once()
+    assert note.call_args.args[0] == "g1" and "NVDA is above" in note.call_args.args[1]

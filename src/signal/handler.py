@@ -1599,8 +1599,9 @@ class SignalHandler:
                     except Exception as fallback_e:
                         logger.error(f"Fallback DM failed: {fallback_e}")
             else:
-                if target_group and result.success and not result.in_history:
-                    await self._note_post(target_group, result.text, effective_bot)
+                note = result.unrecorded_text() if target_group else ""
+                if note:
+                    await self._note_post(target_group, note, effective_bot)
 
         if (group_id, message_ts) in getattr(self.dispatcher, "media_taken", ()):
             return  # a movie/TV request, already in hand

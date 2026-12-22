@@ -146,9 +146,11 @@ class PredictionResolver:
         interval_seconds: int = 900,  # 15 min
         bot_registry=None,
         name_registry=None,
+        note_post=None,
     ):
         self.store = store
         self.name_registry = name_registry
+        self.note_post = note_post
         self.providers = provider_manager
         # Prefer the pool — per-bot phone routing — but accept a bare
         # handler for tests and legacy single-bot wiring. When both are
@@ -602,6 +604,7 @@ class PredictionResolver:
         # multi-phone installs reply from the right number. Falls back
         # to the legacy single handler when no pool is wired.
         sender_handler = self.signal
+        resolver_bot = None
         if self.signal_pool is not None and self.bot_registry is not None:
             kind = "group" if pred.group_id else "dm"
             resolver_bot = self.bot_registry.default_for_kind_sync(kind)
@@ -611,6 +614,10 @@ class PredictionResolver:
                 await sender_handler.send_message(
                     recipient="", message=text, group_id=pred.group_id,
                 )
+                if self.note_post is not None:
+                    await self.note_post(
+                        pred.group_id, text, getattr(resolver_bot, "id", None),
+                    )
             else:
                 # DM context — context_key is "dm:<hash>". We don't have
                 # the phone here (only its hash), so DMs can't be

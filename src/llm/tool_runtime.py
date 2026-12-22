@@ -705,7 +705,7 @@ class ToolLoopRuntime:
                     raise
                 logger.exception("LLM call failed with an answer or changes to report")
                 return ToolLoopOutcome(
-                    kept or _done_note(done), tool_history, total_in, total_out,
+                    "" if kept else _done_note(done), tool_history, total_in, total_out,
                     round_idx, call_count, parallel_batches, "llm_error",
                     _done_note(done), kept,
                 )
@@ -720,9 +720,11 @@ class ToolLoopRuntime:
                     round_idx + 1, call_count, parallel_batches, "complete",
                     _done_note(done), kept,
                 )
+            # After a trade, "logging that in my journal" is no substitute for
+            # saying the trade happened, so the done note stands instead.
             kept = (
                 str(assistant.get("content") or "").strip() or kept
-                if all(tool_call_name(call) in _NOTE_TOOLS for call in calls)
+                if not done and all(tool_call_name(call) in _NOTE_TOOLS for call in calls)
                 else ""
             )
 

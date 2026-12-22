@@ -35,11 +35,13 @@ DEFAULT_RETRIEVAL_ROWS = 200
 
 
 def _retrieval_tokens(text: str) -> set[str]:
-    # "$DAL" and "DAL" are the same word
+    """Words worth matching on. "$DAL" and "DAL" are the same word, and the
+    cashtag keeps tickers that look like nothing: $F, $NOW, $ON."""
+    text = (text or "").lower()
     return {
-        token for token in re.findall(r"\w{2,}", (text or "").lower())
+        token for token in re.findall(r"\w{2,}", text)
         if token not in STOPWORDS
-    }
+    } | set(re.findall(r"\$([a-z]\w*)", text))
 
 
 def format_history_timestamp(created_at: float) -> str:
@@ -649,9 +651,9 @@ class ConversationHistory:
     ) -> list[dict]:
         """Return older exchanges ranked by lexical relevance plus recency.
 
-        A question and its answer are scored and returned together: either
-        half alone is of little use, and the words that match are often only
-        in one of them.
+        A question and its answer are returned together, since either half
+        alone is of little use. The better-matching half ranks the pair, so a
+        long answer doesn't bury the question it belongs to.
 
         The provider still receives a strict recent window.  This method
         searches the retained reservoir and supplies only a few non-duplicate
@@ -700,21 +702,24 @@ class ConversationHistory:
         ranked: list[tuple[float, list[tuple]]] = []
         lowered_query = (query or "").strip().lower()
         for turns in exchanges.values():
-            content_tokens = set().union(
-                *(_retrieval_tokens(row[2]) for row in turns)
-            )
-            overlap = query_tokens & content_tokens
-            if not overlap:
+            best = 0.0
+            for row in turns:
+                content_tokens = _retrieval_tokens(row[2])
+                overlap = query_tokens & content_tokens
+                if not overlap:
+                    continue
+                lexical = len(overlap) / math.sqrt(
+                    max(1, len(query_tokens) * len(content_tokens))
+                )
+                phrase = (
+                    0.35 if lowered_query and lowered_query in row[2].lower()
+                    else 0.0
+                )
+                best = max(best, lexical + phrase)
+            if not best:
                 continue
-            lexical = len(overlap) / math.sqrt(
-                max(1, len(query_tokens) * len(content_tokens))
-            )
-            phrase = 0.35 if lowered_query and any(
-                lowered_query in row[2].lower() for row in turns
-            ) else 0.0
             age_days = max(0.0, now - float(turns[-1][5] or now)) / 86400.0
-            recency = 0.15 / (1.0 + age_days)
-            ranked.append((lexical + phrase + recency, turns))
+            ranked.append((best + 0.15 / (1.0 + age_days), turns))
         ranked.sort(
             key=lambda item: (item[0], item[1][-1][5], item[1][-1][0]),
             reverse=True,

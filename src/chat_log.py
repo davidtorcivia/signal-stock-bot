@@ -48,6 +48,13 @@ CHAT_LOG_TOOL = {
                     "type": "integer",
                     "description": f"Most messages to return, up to {_MAX_LINES}.",
                 },
+                "skip": {
+                    "type": "integer",
+                    "description": (
+                        "Pass over this many of the newest matches, to read "
+                        "further back."
+                    ),
+                },
             },
         },
     },
@@ -82,7 +89,8 @@ class ChatLog:
     async def read(self, args: dict, ctx) -> str:
         hours = _number(args.get("hours"))
         limit = _number(args.get("limit"))
-        limit = min(_MAX_LINES, int(limit)) if limit else _MAX_LINES
+        limit = max(1, min(_MAX_LINES, int(limit))) if limit else _MAX_LINES
+        skip = int(_number(args.get("skip")) or 0)
         rows = await self.group_log.recent(
             ctx.group_id, MAX_ROWS_PER_GROUP,
             floor_at=getattr(ctx.policy, "purge_floor_at", None),
@@ -129,6 +137,11 @@ class ChatLog:
                     "try other words, or no query."
                 )
 
+        matched = len(rows)
+        rows = rows[:max(0, matched - skip)]
+        if not rows:
+            return f"Only {matched} messages match; skip={skip} passes them all."
+
         lines: list[str] = []
         size = 0
         for row in reversed(rows[-limit:]):
@@ -140,11 +153,13 @@ class ChatLog:
             if lines and size > _MAX_TOTAL_CHARS:
                 break
             lines.append(line)
-        found = (
-            f"{len(lines)} messages" if len(lines) == len(rows)
-            else f"The newest {len(lines)} of {len(rows)} messages"
-        )
-        return "\n".join([f"{found}. The log goes back to {since}.", *reversed(lines)])
+        header = f"{len(lines)} of {matched} messages. The log goes back to {since}."
+        if len(lines) < len(rows):
+            header += (
+                f" Call again with skip={skip + len(lines)} for the "
+                f"{len(rows) - len(lines)} before these."
+            )
+        return "\n".join([header, *reversed(lines)])
 
 
 def _number(value) -> Optional[float]:

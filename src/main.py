@@ -607,8 +607,11 @@ async def _warm_pyodide(mcp_manager) -> None:
         )
 
 
-async def _alert_worker(alerts_db, provider_manager, signal_handler):
-    """Poll active alerts and dispatch notifications when conditions trigger."""
+async def _alert_worker(alerts_db, provider_manager, signal_handler, note_post=None):
+    """Poll active alerts and dispatch notifications when conditions trigger.
+
+    `note_post(group_id, text)` lets the model see an alert sent to a group.
+    """
     logger = logging.getLogger(__name__)
     logger.info("Alert worker started")
 
@@ -667,6 +670,8 @@ async def _alert_worker(alerts_db, provider_manager, signal_handler):
                         logger.error(f"Failed to send alert notification: {e}")
                     else:
                         await alerts_db.trigger_alert(alert["id"])
+                        if note_post is not None and alert.get("group_id"):
+                            await note_post(alert["group_id"], msg)
 
             await asyncio.sleep(60)
 
@@ -1079,7 +1084,12 @@ def build_app(config: Config):
 
     # Background alert worker
     asyncio.run_coroutine_threadsafe(
-        _alert_worker(alerts_db, provider_manager, signal_handler),
+        _alert_worker(
+            alerts_db, provider_manager, signal_handler,
+            note_post=lambda group_id, text: ask_command.record_post(
+                group_id, text, default_bot_id,
+            ),
+        ),
         loop,
     )
     logger.info("Background alert worker scheduled")
@@ -1127,6 +1137,7 @@ def build_app(config: Config):
         mcp_manager=mcp_manager,
         bot_registry=bot_registry,
         name_registry=name_registry,
+        note_post=ask_command.record_post,
     )
     asyncio.run_coroutine_threadsafe(prediction_resolver.run_forever(), loop)
     logger.info("Prediction resolver scheduled")

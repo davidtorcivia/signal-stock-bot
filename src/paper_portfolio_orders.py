@@ -778,6 +778,7 @@ class OrdersWorker:
         if chat_key.startswith("group:"):
             group_id = chat_key[len("group:"):]
             sender_handler = self.signal
+            fallback_bot = None
             if self.signal_pool is not None:
                 # No per-context bot lookup here (this is the static
                 # fallback path); route through the default bot's phone.
@@ -798,6 +799,10 @@ class OrdersWorker:
                     message=message,
                     group_id=group_id,
                 )
+                if self.ask is not None:
+                    await self.ask.record_post(
+                        group_id, message, getattr(fallback_bot, "id", None),
+                    )
             except Exception as e:
                 logger.warning(
                     f"Orders watcher: notify failed for {context_key}: {e}"

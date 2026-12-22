@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import copy
 import datetime as dt
 import logging
 from typing import Optional
@@ -345,7 +346,12 @@ class DailyOracleWorker:
             return None, "no deep-think client (llm_factory unwired)"
         # caller_ctx carries the group's policy so deep-think's bot tools
         # (price/news) can actually execute for the live cross-check.
-        caller_ctx = self._synth_ctx(group_id, ctx_policy, "wsb digest", "wsb")
+        # The result goes on a public page, so the tools that read this
+        # group's messages and memories, which need a group's own policy,
+        # are withheld.
+        policy = copy.copy(ctx_policy)
+        policy.kind = "default"
+        caller_ctx = self._synth_ctx(group_id, policy, "wsb digest", "wsb")
         bot_name = (getattr(bot, "display_name", None) if bot else None) or self.bot_name or "Sigil"
         payload = await self.wsb_service.run(
             deep_think_client=dt_client, caller_ctx=caller_ctx, bot_name=bot_name

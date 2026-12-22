@@ -1647,6 +1647,9 @@ Each bar shows:
                 f"{indicator} {sign}{period_change_pct:.2f}% {period_label}\n"
                 f"{quote_time_line([quote] if quote else [])}"
             )
+            extended = extended_line(quote) if quote else None
+            if extended:
+                caption += f"\n{extended}"
             
             return CommandResult.with_chart(caption, chart_base64)
             
