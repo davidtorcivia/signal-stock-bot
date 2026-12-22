@@ -33,8 +33,8 @@ class RatingCommand(BaseCommand):
         if not ctx.args:
             return CommandResult.error("Specify a symbol: !rating AAPL")
         
-        from ..utils import resolve_symbol
-        symbol, name = await resolve_symbol(ctx.args[0])
+        from ..utils import join_names, resolve_symbol
+        symbol, name = await resolve_symbol(join_names(ctx.args)[0])
         
         try:
             import yfinance as yf
@@ -115,8 +115,8 @@ class InsiderCommand(BaseCommand):
         if not ctx.args:
             return CommandResult.error("Specify a symbol: !insider AAPL")
         
-        from ..utils import resolve_symbol
-        symbol, name = await resolve_symbol(ctx.args[0])
+        from ..utils import join_names, resolve_symbol
+        symbol, name = await resolve_symbol(join_names(ctx.args)[0])
         
         try:
             import yfinance as yf
@@ -194,8 +194,8 @@ class ShortCommand(BaseCommand):
         if not ctx.args:
             return CommandResult.error("Specify a symbol: !short AAPL")
         
-        from ..utils import resolve_symbol
-        symbol, name = await resolve_symbol(ctx.args[0])
+        from ..utils import join_names, resolve_symbol
+        symbol, name = await resolve_symbol(join_names(ctx.args)[0])
         
         try:
             import yfinance as yf
@@ -275,12 +275,13 @@ class CorrelationCommand(BaseCommand):
         self.providers = provider_manager
     
     async def execute(self, ctx: CommandContext) -> CommandResult:
-        if len(ctx.args) < 2:
+        from ..utils import join_names, resolve_symbol
+        names = join_names(ctx.args)
+        if len(names) < 2:
             return CommandResult.error("Specify two symbols: !corr AAPL SPY")
         
-        from ..utils import resolve_symbol
-        symbol1, name1 = await resolve_symbol(ctx.args[0])
-        symbol2, name2 = await resolve_symbol(ctx.args[1])
+        symbol1, name1 = await resolve_symbol(names[0])
+        symbol2, name2 = await resolve_symbol(names[1])
         
         try:
             import yfinance as yf

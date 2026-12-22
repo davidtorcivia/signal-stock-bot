@@ -18,6 +18,7 @@ import re
 from datetime import date, datetime
 
 import yfinance as yf
+from yfinance.exceptions import YFRateLimitError
 
 from ..executor import run_blocking
 
@@ -143,6 +144,9 @@ class YahooFinanceProvider(BaseProvider):
             )
         except SymbolNotFoundError:
             raise
+        except (YFRateLimitError, OSError) as e:  # OSError: curl_cffi's errors
+            logger.error(f"Yahoo unavailable for {symbol}: {e}")
+            raise ProviderError("Yahoo is unavailable")
         except Exception as e:
             logger.error(f"Failed to get quote for {symbol}: {e}")
             raise SymbolNotFoundError(f"Symbol not found: {symbol}")

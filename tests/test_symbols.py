@@ -133,3 +133,49 @@ async def test_multi_word_names_work_in_price_quote_and_info(
     pm.get_fundamentals.assert_awaited_with("HD")
     await FundamentalsCommand(pm).execute(_ctx("info", "aapl"))
     pm.get_fundamentals.assert_awaited_with("AAPL")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("module, cls, text, symbol", [
+    ("ta_commands", "TechnicalAnalysisCommand", "general motors", "GM"),
+    ("ta_commands", "RSICommand", "general motors", "GM"),
+    ("stock_commands", "ChartCommand", "bank of america 3m", "BAC"),
+    ("news_commands", "NewsCommand", "wells fargo 3", "WFC"),
+    ("earnings_commands", "EarningsCommand", "home depot", "HD"),
+    ("analytics_commands", "RatingCommand", "home depot", "HD"),
+    ("analytics_commands", "CorrelationCommand", "general motors home depot", "HD"),
+])
+async def test_multi_word_names_reach_every_command_whole(
+    monkeypatch, mock_provider_manager, module, cls, text, symbol,
+):
+    import importlib
+
+    import src.utils
+
+    asked = []
+
+    async def stop_after(query):
+        asked.append((await resolve_symbol(query))[0])
+        if asked[-1] == symbol:
+            raise LookupError
+        return asked[-1], None
+
+    monkeypatch.setattr(src.utils, "resolve_symbol", stop_after)
+    command = getattr(importlib.import_module(f"src.commands.{module}"), cls)(mock_provider_manager)
+    with pytest.raises(LookupError):
+        await command.execute(_ctx(command.name, text))
+
+
+@pytest.mark.asyncio
+async def test_time_span_in_a_price_question_is_not_a_ticker(dispatcher, searches):
+    from types import SimpleNamespace
+
+    asked = []
+
+    async def execute(ctx):
+        asked.extend(ctx.args)
+        return SimpleNamespace(success=True, text="ok", attachments=None)
+
+    dispatcher.commands["price"].execute = execute
+    await dispatcher.dispatch(sender="+1", message="how's tesla price over last 3 months")
+    assert asked == ["TSLA"]

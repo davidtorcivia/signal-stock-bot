@@ -761,8 +761,12 @@ class CommandDispatcher:
                         chained_symbol = intent.symbols[0]
                     
                     logger.info(f"Intent parsed: {intent.command} {intent.symbols} (confidence: {intent.confidence:.2f})")
+                    # What's left ("3m", "--since=2023") isn't a ticker to price.
+                    args = intent.args
+                    if intent.command == "price" and intent.symbols:
+                        args = intent.symbols
                     result = await self._execute_command(
-                        intent.command, intent.args, sender, message, group_id,
+                        intent.command, args, sender, message, group_id,
                         policy, addressed_bot=addressed_bot,
                         quote_text=quote_text, quote_author=quote_author,
                         quote_timestamp=quote_timestamp,

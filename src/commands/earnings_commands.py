@@ -62,8 +62,8 @@ class EarningsCommand(BaseCommand):
         if not ctx.args:
             return CommandResult.error(f"Usage: {self.usage}")
         
-        from ..utils import resolve_symbol
-        symbol, _ = await resolve_symbol(ctx.args[0])
+        from ..utils import join_names, resolve_symbol
+        symbol, _ = await resolve_symbol(join_names(ctx.args)[0])
         
         try:
             import yfinance as yf
@@ -169,8 +169,8 @@ class DividendCommand(BaseCommand):
         if not ctx.args:
             return CommandResult.error(f"Usage: {self.usage}")
         
-        from ..utils import resolve_symbol
-        symbol, _ = await resolve_symbol(ctx.args[0])
+        from ..utils import join_names, resolve_symbol
+        symbol, _ = await resolve_symbol(join_names(ctx.args)[0])
         
         try:
             import yfinance as yf

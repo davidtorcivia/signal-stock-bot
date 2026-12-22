@@ -193,3 +193,8 @@ class TestWatchCommand:
         text, symbols = await watch("remove bitcoin")
         assert "Removed BTC-USD" in text
         assert symbols == ["TSLA"]
+
+    @pytest.mark.asyncio
+    async def test_a_name_of_several_words_is_one_symbol(self, watch):
+        assert (await watch("add bank of america"))[1] == ["BAC"]
+        assert (await watch("remove bank of america"))[1] == []

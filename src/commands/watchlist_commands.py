@@ -139,13 +139,13 @@ class WatchCommand(BaseCommand):
             return CommandResult.error("Specify symbols to add: !watch add AAPL MSFT")
         
         # Validate and resolve symbols
-        from ..utils import resolve_symbol
+        from ..utils import join_names, resolve_symbol
         from .stock_commands import validate_symbol
         
         valid_symbols = []
         invalid = []
         
-        for s in symbols[:20]:  # Limit batch size
+        for s in join_names(symbols)[:20]:  # Limit batch size
             try:
                 resolved, _ = await resolve_symbol(s)
                 is_valid, result = validate_symbol(resolved)

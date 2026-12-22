@@ -62,3 +62,29 @@ async def test_an_unknown_condition_is_refused(mock_provider_manager, tmp_path):
     result, saved = await _alert(mock_provider_manager, tmp_path, "AAPL near 200")
     assert not result.success
     assert saved == []
+
+
+@pytest.mark.parametrize("error, raised", [
+    ("limit", ProviderError), ("network", ProviderError), ("missing", SymbolNotFoundError),
+])
+def test_yahoo_tells_an_outage_from_a_bad_ticker(monkeypatch, error, raised):
+    from yfinance.exceptions import YFRateLimitError
+
+    from src.providers import yahoo
+
+    failure = {"limit": YFRateLimitError(), "network": OSError("down"), "missing": KeyError("x")}[error]
+
+    class _Ticker:
+        def __init__(self, *_a, **_k):
+            pass
+
+        @property
+        def info(self):
+            raise failure
+
+        fast_info = info
+
+    monkeypatch.setattr(yahoo.yf, "Ticker", _Ticker)
+    with pytest.raises(ProviderError) as caught:
+        yahoo.YahooFinanceProvider()._get_quote_sync("AAPL")
+    assert type(caught.value) is raised

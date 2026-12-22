@@ -1366,6 +1366,8 @@ Each bar shows:
             "rsi": False,
             "compare": None,  # Comparison symbol
         }
+        from ..utils import join_names
+        args = join_names(args)
         
         valid_periods = {"1d", "5d", "1w", "1m", "3m", "6m", "1y", "ytd", "5y", "max"}
         

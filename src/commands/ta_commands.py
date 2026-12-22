@@ -294,12 +294,13 @@ Combined verdict based on all indicators:
         
         # Parse args for -full flag
         full_mode = has_full
-        symbol_arg = [a for a in ctx.args if not a.startswith("-")][0] if ctx.args else None
+        from ..utils import join_names, resolve_symbol
+        names = join_names([a for a in ctx.args if not a.startswith("-")])
+        symbol_arg = names[0] if names else None
         
         if not symbol_arg:
             return CommandResult.error(f"Usage: {self.usage}")
         
-        from ..utils import resolve_symbol
         symbol, _ = await resolve_symbol(symbol_arg)
         
         try:
@@ -462,8 +463,8 @@ class TLDRCommand(BaseCommand):
         if not ctx.args:
             return CommandResult.error(f"Usage: {self.usage}")
         
-        from ..utils import resolve_symbol
-        symbol, _ = await resolve_symbol(ctx.args[0])
+        from ..utils import join_names, resolve_symbol
+        symbol, _ = await resolve_symbol(join_names(ctx.args)[0])
         
         try:
             # Need enough data for SMA200
@@ -525,8 +526,8 @@ class RSICommand(BaseCommand):
         if not ctx.args:
             return CommandResult.error(f"Usage: {self.usage}")
         
-        from ..utils import resolve_symbol
-        symbol, _ = await resolve_symbol(ctx.args[0])
+        from ..utils import join_names, resolve_symbol
+        symbol, _ = await resolve_symbol(join_names(ctx.args)[0])
         
         try:
             # A year, because the smoothing carries on from the first bar
@@ -594,8 +595,8 @@ class SMACommand(BaseCommand):
         if not ctx.args:
             return CommandResult.error(f"Usage: {self.usage}")
         
-        from ..utils import resolve_symbol
-        symbol, _ = await resolve_symbol(ctx.args[0])
+        from ..utils import join_names, resolve_symbol
+        symbol, _ = await resolve_symbol(join_names(ctx.args)[0])
         
         # Parse periods
         periods = []
@@ -667,8 +668,8 @@ class MACDCommand(BaseCommand):
         if not ctx.args:
             return CommandResult.error(f"Usage: {self.usage}")
         
-        from ..utils import resolve_symbol
-        symbol, _ = await resolve_symbol(ctx.args[0])
+        from ..utils import join_names, resolve_symbol
+        symbol, _ = await resolve_symbol(join_names(ctx.args)[0])
         
         try:
             bars = await self.providers.get_historical(symbol, "3mo", "1d")
@@ -736,8 +737,8 @@ class SupportResistanceCommand(BaseCommand):
         if not ctx.args:
             return CommandResult.error(f"Usage: {self.usage}")
         
-        from ..utils import resolve_symbol
-        symbol, _ = await resolve_symbol(ctx.args[0])
+        from ..utils import join_names, resolve_symbol
+        symbol, _ = await resolve_symbol(join_names(ctx.args)[0])
         
         try:
             bars = await self.providers.get_historical(symbol, "3mo", "1d")
