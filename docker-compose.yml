@@ -21,8 +21,9 @@ services:
       # unbuffered channel and drops an envelope that lands while the
       # previous one is still being written (lost media requests); this
       # POST is synchronous in the receive loop. The handler dedups the two.
-      # It sends no headers, so setting WEBHOOK_SECRET would 401 every POST.
-      - RECEIVE_WEBHOOK_URL=http://stock-bot:5000/webhook
+      # It can't send headers, so WEBHOOK_SECRET from .env goes in the URL:
+      # letters and digits only, or it arrives mangled and is rejected.
+      - RECEIVE_WEBHOOK_URL=http://stock-bot:5000/webhook?secret=${WEBHOOK_SECRET:-}
     volumes:
       - ./data/signal-cli:/home/.local/share/signal-cli
     networks:

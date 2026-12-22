@@ -70,8 +70,13 @@ def create_app(
     @app.route("/webhook", methods=["POST"])
     def webhook():
         if webhook_secret:
-            provided = request.headers.get("X-Webhook-Secret", "")
-            if not hmac.compare_digest(provided, webhook_secret):
+            # signal-api can't send headers, so its URL carries ?secret=.
+            provided = (
+                request.headers.get("X-Webhook-Secret")
+                or request.args.get("secret", "")
+            )
+            # Bytes: compare_digest rejects str with non-ASCII characters.
+            if not hmac.compare_digest(provided.encode(), webhook_secret.encode()):
                 logger.warning("Webhook rejected: invalid or missing secret")
                 return jsonify({"status": "error", "message": "unauthorized"}), 401
 

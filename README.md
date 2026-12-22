@@ -899,7 +899,7 @@ Comparing $MSFT and $GOOGL today
 | `ADMIN_PASSWORD_HASH_PATH` | No | `data/admin_password.hash` (file) / `/app/admin_password.hash` (in-container) | Override hash file path |
 | `FLASK_SECRET_KEY` | Required for admin UI | — | Sign session cookies. Generate with `python -m src.admin_setup` |
 | `SESSION_COOKIE_SECURE` | No | `false` | Set `true` when behind HTTPS |
-| `WEBHOOK_SECRET` | No | — | If set, `/webhook` requires `X-Webhook-Secret: <value>` header |
+| `WEBHOOK_SECRET` | No | — | If set, `/webhook` requires it, as an `X-Webhook-Secret` header or `?secret=` (which compose adds to signal-api's URL). Letters and digits only. Set it when `ADMIN_BIND_HOST` is not loopback |
 | `ADMIN_BIND_HOST` | No | `127.0.0.1` (compose) | Interface to bind admin UI port to. Set `0.0.0.0` for LAN |
 
 LLM, MCP server, and per-context settings are managed entirely in the web UI — no env vars.

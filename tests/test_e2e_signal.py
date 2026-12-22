@@ -179,3 +179,20 @@ async def test_fallback_dm_comes_from_the_bot_that_answered(bot, signal_api, mon
     [(number, text)] = bot.sends()
     assert number == ARTAUD
     assert text.startswith("this is artaud") and "Replied privately" in text
+
+
+@pytest.mark.parametrize("secret", ["s3cret", "sécret"])
+async def test_webhook_secret_is_accepted_in_header_or_url(bot, secret):
+    app = create_app(bot.pool.default(), loop=asyncio.get_running_loop(),
+                     webhook_secret=secret, signal_pool=bot.pool)
+    client = app.test_client()
+    typing = {"envelope": {"sourceUuid": USER_UUID, "timestamp": 1}}
+
+    def post(**kw):
+        return client.post("/webhook", json=typing, **kw).status_code
+
+    assert post(query_string={"secret": secret}) == 200
+    assert post(headers={"X-Webhook-Secret": "s3cret"}) == (200 if secret == "s3cret" else 401)
+    assert post(query_string={"secret": "wrong"}) == 401
+    assert post(query_string={"secret": ""}) == 401
+    assert post() == 401
