@@ -30,7 +30,9 @@ _META_LEAK_PATTERNS = (
 
 
 _TOOL_CALL_LEAK_RE = re.compile(
-    r"</?\|?(?:function[=\s>]|parameter=|tool[_▁\s]?call|invoke[\s=>])[\s\S]*$",
+    # DeepSeek writes its markers with the full-width bar.
+    r"</?[|｜]?(?:DSML[|｜]|antml:)?"
+    r"(?:function(?:_calls)?[=\s>]|parameter=|tool[_▁\s]?call|invoke[\s=>])[\s\S]*$",
     re.IGNORECASE,
 )
 

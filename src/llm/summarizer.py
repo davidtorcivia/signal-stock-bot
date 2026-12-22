@@ -201,26 +201,32 @@ class Summarizer:
             self._locks[context_key] = lock
         return lock
 
-    @staticmethod
-    def _format_turn(turn: dict) -> str:
+    def _format_turn(self, turn: dict) -> str:
         role = turn.get("role") or "?"
         content = (turn.get("content") or "").strip()
         if not content:
             return ""
         if role == "user":
-            tail = turn.get("sender_tail")
-            label = f"...{tail}" if tail else "user"
+            label = self._person(turn) or "user"
             stamp = format_history_timestamp(turn.get("created_at"))
             return f"[turn h{turn.get('id')}; {label}; {stamp}] {content}"
         if role == "assistant":
             stamp = format_history_timestamp(turn.get("created_at"))
-            return f"[turn h{turn.get('id')}; bot; {stamp}] {content}"
+            person = self._person(turn)
+            label = f"bot to {person}" if person else "bot"
+            return f"[turn h{turn.get('id')}; {label}; {stamp}] {content}"
         if role == "tool":
             # Tool results are too noisy and too long for the summary
             # context. Skip them — the LLM's own assistant turn that
             # follows will reference whatever was useful.
             return ""
         return f"[{role}] {content}"
+
+    def _person(self, turn: dict) -> Optional[str]:
+        """The name replayed history uses for this turn's human."""
+        return self.history._attribution_label(
+            turn.get("user_hash"), turn.get("sender_tail"),
+        )
 
     async def maybe_summarize(
         self,

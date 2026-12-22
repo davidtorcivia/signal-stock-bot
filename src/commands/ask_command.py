@@ -71,6 +71,7 @@ from ..llm import (
 from ..llm.client import DEFAULT_SYSTEM_PROMPT
 from ..llm.mcp_broker import (
     MCP_BROKER_TOOLS,
+    allowed_mcp_tools,
     server_directory,
     MCP_DISCOVER_NAME,
     MCP_INVOKE_NAME,
@@ -1162,6 +1163,24 @@ class AskCommand(BaseCommand):
                 pass
         return self._sender_label(phone)
 
+    def _unknown_tool_reply(self, name: str, valid_names: set, policy) -> str:
+        """Point a near miss at the real tool; wave an invention away."""
+        if f"bot__{name}" in valid_names:
+            return f"ERROR: the tool is called bot__{name}. Call that instead."
+        if MCP_INVOKE_NAME in valid_names and any(
+            tool.qualified_name == name
+            for tool in allowed_mcp_tools(self.mcp_manager, policy)
+        ):
+            return (
+                f"ERROR: call this through {MCP_INVOKE_NAME} with "
+                f"name={name!r} and the same arguments."
+            )
+        return (
+            f"No tool named '{name}' exists. This message is "
+            f"conversational — no tool is needed. Respond to the "
+            f"user directly in your own voice."
+        )
+
     def _collect_tools(self, policy=None, bot=None) -> Optional[list[dict]]:
         schemas: list[dict] = []
         if self.bot_tools is not None:
@@ -1353,6 +1372,8 @@ class AskCommand(BaseCommand):
         # An unprompted reply may choose silence; anyone who asked needs to
         # hear what was done, or they will ask for it again.
         if not outcome.content and not caller_ctx.implicit_reason:
+            if outcome.kept and not caller_ctx.automation_source:
+                return outcome.kept
             return outcome.done_note
         return outcome.content
 
@@ -2591,10 +2612,8 @@ class AskCommand(BaseCommand):
                     f"Rejecting hallucinated tool call {name!r}; "
                     f"valid={sorted(n for n in valid_names if n)[:10]}..."
                 )
-                content = (
-                    f"No tool named '{name}' exists. This message is "
-                    f"conversational — no tool is needed. Respond to the "
-                    f"user directly in your own voice."
+                content = self._unknown_tool_reply(
+                    name, valid_names, caller_ctx.policy,
                 )
                 messages.append({
                     "role": "tool",

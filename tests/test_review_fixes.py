@@ -113,7 +113,7 @@ def test_strip_tool_call_leak_function_markup():
 
 
 def test_strip_tool_call_leak_deepseek_markers():
-    leaked = "Sure.\n<|tool▁calls▁begin|>{...}"
+    leaked = "Sure.\n<｜tool▁calls▁begin｜>{...}"
     assert _strip_tool_call_leak(leaked) == "Sure."
 
 

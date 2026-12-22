@@ -348,7 +348,7 @@ class PredictionResolver:
 
         user_content = (
             f"Prediction: \"{pred.claim}\"\n"
-            f"Made by [{self._label(pred)}]\n"
+            f"Made by [{self._label(pred)}] on {_iso(pred.created_at)}\n"
             f"Deadline (now passed): "
             f"{_iso(pred.deadline_utc)}\n\n"
             f"Judge it now."

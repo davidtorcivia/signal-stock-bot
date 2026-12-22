@@ -18,7 +18,7 @@ import aiosqlite
 logger = logging.getLogger(__name__)
 
 TOOL_RESULT_VERSION = 1
-DEFAULT_MAX_TOOL_RESULT_CHARS = 6000
+DEFAULT_MAX_TOOL_RESULT_CHARS = 12_000
 DEFAULT_MAX_STAGNANT_ROUNDS = 2
 DEFAULT_TOOL_LOOP_SECONDS = 180.0
 DEFAULT_TOOL_ARTIFACT_DIR = Path("data/tool_artifacts")
@@ -186,6 +186,9 @@ _DURABLE_MUTATIONS = frozenset({
 # Notes the bot keeps for itself. Losing sight of one costs nothing, so these
 # alone don't justify a reply when the model fails mid-request.
 _BOOKKEEPING_TOOLS = frozenset({"remember", "portfolio_journal_append"})
+# Tools whose result can't change what the model was about to say, so text
+# written beside them is the answer rather than a "let me check".
+_NOTE_TOOLS = _BOOKKEEPING_TOOLS | {"predict_self"}
 
 
 DONE_NOTE_HEADER = "Done, but I couldn't write it up:"
@@ -293,12 +296,22 @@ def ensure_tool_result_envelope(
         "freshness": "just_fetched" if is_read_only_tool(name) else "not_applicable",
         "data": data,
         "truncated": truncated,
-        "warning": "full result stored out of band" if truncated else None,
+        "warning": None,
         "artifact_id": artifact_id,
     }
     if reused:
         envelope["reused"] = reused
-    encoded = _canonical(envelope)
+
+    def encode() -> str:
+        if envelope["truncated"]:
+            shown = len(str(envelope["data"]))
+            envelope["warning"] = (
+                f"first {shown} of {len(text)} characters; "
+                "ask for something narrower to see the rest"
+            )
+        return _canonical(envelope)
+
+    encoded = encode()
     while len(encoded) > max_chars and envelope["data"]:
         # The metadata itself is small; shrink only data and always re-encode
         # complete JSON rather than slicing the serialized object.
@@ -306,7 +319,7 @@ def ensure_tool_result_envelope(
         data_text = str(envelope["data"])
         envelope["data"] = data_text[:max(0, len(data_text) - over - 8)] + "…"
         envelope["truncated"] = True
-        encoded = _canonical(envelope)
+        encoded = encode()
     if len(encoded) > max_chars:
         # Extremely small caller-provided caps can be smaller than the normal
         # metadata. Retain the contract fields in a minimal valid object.
@@ -366,6 +379,8 @@ class ToolLoopOutcome:
     stop_reason: str = "complete"
     # Plain account of the changes made, for when the model wrote nothing.
     done_note: str = ""
+    # An answer written beside note-keeping calls, when nothing followed it.
+    kept: str = ""
 
 
 class DurableToolLedger:
@@ -665,6 +680,7 @@ class ToolLoopRuntime:
         call_count = 0
         parallel_batches = 0
         done: list[str] = []
+        kept = ""
         started = time.monotonic()
 
         for round_idx in range(self.max_rounds):
@@ -684,13 +700,13 @@ class ToolLoopRuntime:
                 assistant = await chat(messages, tools)
             except Exception:
                 # An error here would invite a retry that repeats the change.
-                if not done:
+                if not done and not kept:
                     raise
-                logger.exception("LLM call failed after tools changed state")
+                logger.exception("LLM call failed with an answer or changes to report")
                 return ToolLoopOutcome(
-                    _done_note(done), tool_history, total_in, total_out,
+                    kept or _done_note(done), tool_history, total_in, total_out,
                     round_idx, call_count, parallel_batches, "llm_error",
-                    _done_note(done),
+                    _done_note(done), kept,
                 )
             total_in += int(assistant.pop("_dt_tokens_in", 0) or 0)
             total_out += int(assistant.pop("_dt_tokens_out", 0) or 0)
@@ -701,8 +717,13 @@ class ToolLoopRuntime:
                 return ToolLoopOutcome(
                     content or empty_response, tool_history, total_in, total_out,
                     round_idx + 1, call_count, parallel_batches, "complete",
-                    _done_note(done),
+                    _done_note(done), kept,
                 )
+            kept = (
+                str(assistant.get("content") or "").strip() or kept
+                if all(tool_call_name(call) in _NOTE_TOOLS for call in calls)
+                else ""
+            )
 
             remaining = self.max_calls - call_count
             budget_exhausted = remaining <= 0 or len(calls) > remaining

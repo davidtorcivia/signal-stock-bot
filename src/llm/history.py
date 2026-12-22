@@ -35,8 +35,9 @@ DEFAULT_RETRIEVAL_ROWS = 200
 
 
 def _retrieval_tokens(text: str) -> set[str]:
+    # "$DAL" and "DAL" are the same word
     return {
-        token for token in re.findall(r"[\w$]{2,}", (text or "").lower())
+        token for token in re.findall(r"\w{2,}", (text or "").lower())
         if token not in STOPWORDS
     }
 
@@ -646,7 +647,11 @@ class ConversationHistory:
         bot_id: Optional[int] = None,
         attribute_senders: bool = False,
     ) -> list[dict]:
-        """Return older turns ranked by lexical relevance plus recency.
+        """Return older exchanges ranked by lexical relevance plus recency.
+
+        A question and its answer are scored and returned together: either
+        half alone is of little use, and the words that match are often only
+        in one of them.
 
         The provider still receives a strict recent window.  This method
         searches the retained reservoir and supplies only a few non-duplicate
@@ -681,27 +686,43 @@ class ConversationHistory:
             rows = await cursor.fetchall()
 
         now = time.time()
-        ranked: list[tuple[float, tuple]] = []
-        lowered_query = (query or "").strip().lower()
-        for row in rows:
+        exchanges: dict[str, list[tuple]] = {}
+        for row in reversed(rows):  # oldest first, so a question opens its own
             turn_id = f"h{row[0]}"
             if turn_id in excluded:
                 continue
-            content_tokens = _retrieval_tokens(row[2])
+            opener = (
+                row[6] if row[1] == "assistant" and row[6] in exchanges
+                else turn_id
+            )
+            exchanges.setdefault(opener, []).append(row)
+
+        ranked: list[tuple[float, list[tuple]]] = []
+        lowered_query = (query or "").strip().lower()
+        for turns in exchanges.values():
+            content_tokens = set().union(
+                *(_retrieval_tokens(row[2]) for row in turns)
+            )
             overlap = query_tokens & content_tokens
             if not overlap:
                 continue
             lexical = len(overlap) / math.sqrt(
                 max(1, len(query_tokens) * len(content_tokens))
             )
-            phrase = 0.35 if lowered_query and lowered_query in row[2].lower() else 0.0
-            age_days = max(0.0, now - float(row[5] or now)) / 86400.0
+            phrase = 0.35 if lowered_query and any(
+                lowered_query in row[2].lower() for row in turns
+            ) else 0.0
+            age_days = max(0.0, now - float(turns[-1][5] or now)) / 86400.0
             recency = 0.15 / (1.0 + age_days)
-            ranked.append((lexical + phrase + recency, row))
-        ranked.sort(key=lambda item: (item[0], item[1][5], item[1][0]), reverse=True)
+            ranked.append((lexical + phrase + recency, turns))
+        ranked.sort(
+            key=lambda item: (item[0], item[1][-1][5], item[1][-1][0]),
+            reverse=True,
+        )
 
         results = []
-        for score, row in ranked[:limit]:
+        chosen = [(score, row) for score, turns in ranked for row in turns]
+        for score, row in chosen[:limit]:
             row_id, role, content, sender_tail, user_hash, created_at, parent_ref = row
             label = role
             if attribute_senders:

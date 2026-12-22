@@ -292,6 +292,12 @@ async def chat(
     if resp.stop_reason == "refusal":
         raise RuntimeError(f"Claude refused ({getattr(resp.stop_details, 'category', None)})")
 
+    if resp.stop_reason == "max_tokens":
+        logger.warning(
+            f"Claude reply cut off by max_tokens: model={model} "
+            f"output_tokens={resp.usage.output_tokens}"
+        )
+
     text = "".join(b.text for b in resp.content if b.type == "text")
     tool_calls = [
         {"id": b.id, "type": "function",

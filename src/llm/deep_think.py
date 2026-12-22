@@ -46,7 +46,11 @@ from ..cache import get_metrics
 from ..emby import LIBRARY_TOOL_NAME, dispatch_library_tool, library_tool_schemas
 from ..memory import dispatch_memory_tool, memory_tool_schemas
 from . import anthropic_backend
-from .client import _ensure_reasoning_content, _extract_cache_tokens
+from .client import (
+    _ensure_reasoning_content,
+    _extract_cache_tokens,
+    _inject_current_time,
+)
 from .mcp_broker import (
     server_directory,
     MCP_BROKER_TOOLS,
@@ -703,7 +707,7 @@ class DeepThinkClient:
         )
         if caller_ctx is not None and outcome.done_note:
             caller_ctx.done_note = outcome.done_note
-        content = outcome.content or outcome.done_note or (
+        content = outcome.content or outcome.kept or outcome.done_note or (
             f"({self._role_label} produced no final answer — the model "
             "stopped while still reasoning)"
         )
@@ -940,6 +944,8 @@ class DeepThinkClient:
             {"role": "system", "content": cfg["system_prompt"]},
             {"role": "user", "content": user_content},
         ]
+        # Once, not per round: a new minute mid-loop would miss the cache.
+        messages = _inject_current_time(messages)
         cache_plan = PromptCachePlan.from_blocks(
             stable=[("deep_think_system", cfg["system_prompt"])],
             volatile=[("deep_think_request", user_content)],

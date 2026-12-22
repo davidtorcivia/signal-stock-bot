@@ -1116,7 +1116,9 @@ PORTFOLIO_PLACE_OPTION_ORDER_TOOL = {
             "`side`+`kind`:\n"
             "  - sell + stop  → premium-based stop-loss (fires when premium ≤ trigger)\n"
             "  - sell + limit → take-profit (fires when premium ≥ trigger)\n"
-            "  - buy + stop   → momentum entry (fires when premium ≥ trigger)\n"
+            "  - buy + stop   → momentum entry (fires when premium ≥ trigger), "
+            "or the stop-loss on a contract you WROTE: pass `qty`, because "
+            "close_position is sell-only\n"
             "  - buy + limit  → pullback entry (fires when premium ≤ trigger)\n\n"
             "Sizing: pass either `qty` (whole number of contracts) or "
             "`close_position=true` (sell-only — closes the full position "
@@ -1204,8 +1206,8 @@ PORTFOLIO_SELL_OPTION_TOOL = {
             "value (which may be lower than the live premium for ITM "
             "contracts with remaining time value).\n\n"
             "Long-only enforcement: you can only close (or partially "
-            "close) positions you actually hold. There is no "
-            "sell-to-open path."
+            "close) positions you actually hold. To open a short, use "
+            "portfolio_write_option."
         ),
         "parameters": {
             "type": "object",

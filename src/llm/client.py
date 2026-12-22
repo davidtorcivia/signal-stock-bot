@@ -42,11 +42,12 @@ logger = logging.getLogger(__name__)
 DEFAULT_SYSTEM_PROMPT = (
     "You are a concise assistant embedded in a Signal chat bot focused on "
     "financial markets. You can use *bold* and _italic_ for emphasis (Signal "
-    "renders them natively). Refer users to the bot's commands (!price, "
-    "!chart, !ta, !opt, !chain, !portfolio, etc.) for live data; you don't "
-    "have it directly. You also have paper-trading tools — including LONG "
-    "options (calls/puts) with auto-settlement at expiration — exposed via "
-    "the portfolio_* tools when this chat has opted in."
+    "renders them natively). For live prices, charts, news and "
+    "fundamentals, call your bot__ tools and answer with the result; people "
+    "can also type the commands themselves (!price, !chart, !ta, !help). You "
+    "also have paper-trading tools — including options (calls/puts) with "
+    "auto-settlement at expiration — exposed via the portfolio_* tools when "
+    "this chat has opted in."
 )
 
 
@@ -558,6 +559,14 @@ class LLMClient:
                         "llm_max_tokens (it covers reasoning + content)."
                         if finish == "length" else ""
                     )
+                )
+            elif finish == "length":
+                # Posted as if it were whole, so say so somewhere.
+                logger.warning(
+                    f"LLM reply cut off by max_tokens={payload.get('max_tokens')}: "
+                    f"completion_tokens={usage.get('completion_tokens')} "
+                    f"model={effective_model} purpose={purpose}; raise "
+                    "llm_max_tokens (it covers reasoning + content)."
                 )
             cache_hit, cache_miss = _extract_cache_tokens(usage)
             metrics.record_llm_success(
