@@ -477,3 +477,33 @@ async def test_turns_to_summarize_max_id_scoped_per_bot(tmp_path):
         if t["role"] == "assistant"
     ]
     assert any("A reply" in c for c in a_assistant_contents)
+
+
+# ---------- commands a bot calls as tools ----------------------------------
+
+@pytest.mark.asyncio
+async def test_command_called_as_a_tool_runs_as_the_calling_bot():
+    from types import SimpleNamespace
+
+    from src.commands.base import BaseCommand, CommandContext, CommandResult
+    from src.commands.dispatcher import CommandDispatcher
+    from src.commands.tools import BotCommandTools
+
+    class WhoCommand(BaseCommand):
+        name, description, usage = "who", "whose book", "!who"
+
+        async def execute(self, ctx):
+            return CommandResult.ok(ctx.portfolio_key())
+
+    default, asked = _FakeBot(1, "Sigil"), _FakeBot(2, "Artaud")
+    dispatcher = CommandDispatcher(bot_registry=SimpleNamespace(
+        default_for_kind_sync=lambda kind: default,
+    ))
+    dispatcher.register(WhoCommand())
+    ctx = CommandContext(
+        sender="+1", group_id="battle-arena", raw_message="", command="ask",
+        args=[], bot=asked,
+    )
+
+    result = await BotCommandTools(dispatcher).call("bot__who", {"args": []}, ctx)
+    assert result.text == portfolio_context_key(CTX, bot_id=2)

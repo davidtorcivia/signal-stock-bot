@@ -113,6 +113,7 @@ class BotCommandTools:
             raw_message,
             caller_ctx.group_id,
             caller_ctx.policy,
+            addressed_bot=caller_ctx.bot,
         )
 
 
