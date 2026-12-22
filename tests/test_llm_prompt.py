@@ -1227,3 +1227,21 @@ async def test_provider_error_details_stay_out_of_the_chat(error, shown):
         assert result.text == (
             "◇ I couldn't reach my model just now. Try again in a minute."
         )
+
+
+@pytest.mark.asyncio
+async def test_every_portfolio_tool_the_model_is_offered_has_a_handler():
+    executor = _FakeExecutor()
+    ask = AskCommand(
+        _CapturingLLM(), _NoopHistory(), portfolio_executor=executor,
+        portfolio_journal=object(),
+    )
+    tools = ask._collect_tools()
+    names = [t["function"]["name"] for t in tools]
+    assert "portfolio_write_option" in names and "portfolio_close_option" in names
+    for name in names:
+        messages = []
+        await ask._execute_tool_call(
+            _calls(name)["tool_calls"][0], messages, _ask_ctx("x"), [], tools=tools,
+        )
+        assert "unknown tool" not in messages[0]["content"], name

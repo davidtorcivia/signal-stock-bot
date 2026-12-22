@@ -2649,6 +2649,8 @@ class AskCommand(BaseCommand):
                 "portfolio_option_quote",
                 "portfolio_buy_option",
                 "portfolio_sell_option",
+                "portfolio_write_option",
+                "portfolio_close_option",
             )
             and self.portfolio_executor is not None
         )
