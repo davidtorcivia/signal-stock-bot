@@ -7,11 +7,13 @@ and comes back when it closes, so no other trade can spend money pledged
 against an obligation, and equity still counts it.
 """
 
+import datetime as dt
 import tempfile
 import time
 from pathlib import Path
 from types import SimpleNamespace
 
+import aiosqlite
 import pytest
 
 from src.paper_portfolio import (
@@ -776,6 +778,41 @@ async def test_short_settlement_says_what_happened_to_the_cash(
     prompt = OrdersWorker._build_settlement_prompt([settlement])
     assert outcome in prompt
     assert "returned to cash" not in prompt
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("days_ago, settled", [
+    (5, 0),   # split while the contract was held
+    (40, 1),  # split long before it was opened
+])
+async def test_a_contract_is_not_settled_across_a_split(
+    store, caplog, days_ago, settled,
+):
+    """A $100-strike put against a post-10:1 price of $10 would cost the
+    writer $9,000 that was never owed."""
+    from src.paper_portfolio_executor import PaperPortfolioExecutor
+
+    class _Yahoo:
+        async def get_quote(self, symbol):
+            return SimpleNamespace(price=10.0)
+
+        async def get_split_dates(self, symbol):
+            return [dt.date.today() - dt.timedelta(days=days_ago)]
+
+    await _write_put(
+        store, strike=100.0, qty=1, premium=2.0, expiration=time.time() - 60,
+    )
+    async with aiosqlite.connect(store.db_path) as db:
+        await db.execute(
+            "UPDATE option_trades SET ts = ?", (time.time() - 20 * DAY,),
+        )
+        await db.commit()
+    ex = PaperPortfolioExecutor(store, _Yahoo())
+    assert (await ex.settle_expired_options())["settled"] == settled
+    assert (await ex.settle_expired_options())["settled"] == 0
+    held = await store.get_option_position(CTX, "ACME991231P00100000")
+    assert (held is None) is bool(settled)
+    assert caplog.text.count("NOT settling") == (0 if settled else 1)
 
 
 # ── one row, one collateral basis ──────────────────────────────────────────

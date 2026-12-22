@@ -10,7 +10,7 @@ import asyncio
 import logging
 import time
 from typing import Optional
-from datetime import datetime
+from datetime import date, datetime
 
 from .base import (
     BaseProvider,
@@ -272,6 +272,13 @@ class ProviderManager:
             raise last_error
         raise ProviderError("All providers failed")
     
+    async def get_split_dates(self, symbol: str) -> list[date]:
+        """Ex-dates of past splits, from the first provider that has them"""
+        for provider in self.providers:
+            if hasattr(provider, 'get_split_dates'):
+                return await self._call_provider(provider, 'get_split_dates', symbol)
+        raise ProviderError("No providers available for splits")
+
     async def get_fundamentals(self, symbol: str) -> Fundamentals:
         """Get fundamentals with fallback"""
         # Check cache

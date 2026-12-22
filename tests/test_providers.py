@@ -149,6 +149,23 @@ class TestAlphaVantageProvider:
             assert exc_info.value.retry_after == 60
 
 
+class TestSplitDates:
+    @pytest.mark.asyncio
+    async def test_dates_come_from_the_first_provider_that_has_them(self):
+        import pandas as pd
+        manager = ProviderManager(enable_cache=False)
+        manager.add_provider(AlphaVantageProvider("key"))
+        manager.add_provider(YahooFinanceProvider())
+        splits = pd.Series(
+            [4.0, 10.0],
+            index=pd.DatetimeIndex(["2021-07-20", "2024-06-10"], tz="America/New_York"),
+        )
+        with patch("src.providers.yahoo.yf.Ticker") as ticker:
+            ticker.return_value.splits = splits
+            dates = await manager.get_split_dates("NVDA")
+        assert [d.isoformat() for d in dates] == ["2021-07-20", "2024-06-10"]
+
+
 class TestCacheLifetimes:
     """Prices and bars must not outlive their usefulness: paper trades
     fill at cached quotes and the TA commands read the last bar."""

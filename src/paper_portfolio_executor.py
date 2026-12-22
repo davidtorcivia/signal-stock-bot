@@ -111,6 +111,11 @@ _MAX_OPTION_POSITIONS_PER_CONTEXT = 200
 # determine intrinsic. LONG positions only: settling a SHORT at $0 is
 # its best case, not its worst, so those are left open instead.
 _SETTLEMENT_STALE_GRACE_SECONDS = 86400  # 24 hours
+# A sell-stop is taken for pre-split when the PREVIOUS close was already
+# this far under its trigger: with a tick every 5 minutes it would have
+# fired yesterday, so the gap must come from the price being restated.
+# 0.75 catches a 3:2 split under a stop set 10% below the price.
+_SPLIT_STOP_RATIO = 0.75
 
 
 def _order_to_view(order: Order) -> dict:
@@ -163,6 +168,66 @@ class PaperPortfolioExecutor:
     def __init__(self, store: PortfolioStore, provider_manager):
         self.store = store
         self.providers = provider_manager
+        # Stops and expired contracts held back because the ticker looks
+        # split. Remembered so each is logged once, not every tick.
+        self._held_for_split: set = set()
+
+    def _hold_for_split(self, key, message: str) -> None:
+        if key not in self._held_for_split:
+            self._held_for_split.add(key)
+            logger.error(message)
+
+    async def _stop_predates_split(self, order: Order) -> bool:
+        """True if this triggered order is a share sell-stop whose trigger
+        is in pre-split dollars. Positions and orders aren't adjusted for
+        splits, so firing it would book a loss that never happened."""
+        if order.contract_symbol or order.side != SIDE_SELL or order.kind != KIND_STOP:
+            return False
+        try:
+            quote = await self.providers.get_quote(order.ticker)
+        except Exception:
+            return False
+        prev_close = getattr(quote, "prev_close", None)
+        if not prev_close or prev_close >= _SPLIT_STOP_RATIO * order.trigger_price:
+            return False
+        self._hold_for_split(
+            order.id,
+            f"orders watcher: NOT firing stop #{order.id} on {order.ticker}: "
+            f"yesterday's close ${prev_close:.2f} was already far below its "
+            f"${order.trigger_price:.2f} trigger, which looks like a stock "
+            f"split. Positions and orders are not split-adjusted: correct "
+            f"both in the portfolio database, or cancel the order",
+        )
+        return True
+
+    async def _option_predates_split(self, op) -> bool:
+        """True if the underlying split after this contract was opened, so
+        its strike can't be compared with today's share price."""
+        key = (op.context_key, op.contract_symbol)
+        if key in self._held_for_split:
+            return True
+        trades = await self.store.list_option_trades(op.context_key, limit=5000)
+        opened = [t.ts for t in trades if t.contract_symbol == op.contract_symbol]
+        if not opened:
+            return False
+        opened_on = dt.datetime.fromtimestamp(min(opened), tz=_ET).date()
+        try:
+            splits = await self.providers.get_split_dates(op.underlying)
+        except Exception as e:
+            logger.debug(f"settle: split lookup failed for {op.underlying}: {e}")
+            return False
+        since = [d for d in splits if d > opened_on]
+        if not since:
+            return False
+        self._hold_for_split(
+            key,
+            f"settle: NOT settling {op.contract_symbol} "
+            f"(ctx={op.context_key}): {op.underlying} split on {since[0]}, "
+            f"after the contract was opened, so its strike is in pre-split "
+            f"dollars. It stays open until the portfolio is corrected in "
+            f"the database or reset",
+        )
+        return True
 
     async def _fetch_price(self, ticker: str) -> tuple[Optional[float], Optional[str]]:
         """Returns (price, error). Exactly one is None.
@@ -953,6 +1018,8 @@ class PaperPortfolioExecutor:
                 continue
             if not order.should_fire(price):
                 continue
+            if await self._stop_predates_split(order):
+                continue
             ok, note = await self._fire_order(order, price)
             if ok:
                 n_filled += 1
@@ -1652,6 +1719,8 @@ class PaperPortfolioExecutor:
                 else:
                     errors += 1
                     continue
+            elif await self._option_predates_split(op):
+                continue
             else:
                 intrinsic = occ_intrinsic_value(op.option_type, op.strike, spot)
                 reason = (

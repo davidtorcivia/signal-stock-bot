@@ -937,6 +937,38 @@ async def test_orders_watcher_fires_stop_loss(store, open_market):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("prev_close, price, fires", [
+    (101.0, 100.0, False),  # 10:1 split: restated close far under the stop
+    (505.0, 500.0, False),  # 2:1 split
+    (960.0, 500.0, True),   # a real one-day crash
+    (905.0, 890.0, True),
+])
+async def test_stop_loss_is_held_when_the_ticker_looks_split(
+    store, open_market, caplog, prev_close, price, fires,
+):
+    class _Quotes:
+        async def get_quote(self, symbol):
+            return SimpleNamespace(price=price, prev_close=prev_close)
+
+    await store.buy(CTX, "NVDA", qty=0.9, price=1000.0)
+    await store.create_order(
+        CTX, ticker="NVDA", side="sell", kind="stop", trigger_price=900.0,
+        close_position=True,
+    )
+    executor = PaperPortfolioExecutor(store, _Quotes())
+    stats = await executor.try_fill_pending()
+    await executor.try_fill_pending()
+    position = await store.get_position(CTX, "NVDA")
+    if fires:
+        assert stats["filled"] == 1
+        assert position is None
+    else:
+        assert stats["filled"] == stats["failed"] == 0
+        assert position.qty == pytest.approx(0.9)
+        assert caplog.text.count("looks like a stock split") == 1
+
+
+@pytest.mark.asyncio
 async def test_orders_watcher_groups_quotes_per_ticker(store, open_market):
     """Two pending orders on the same ticker should result in ONE
     quote fetch, not two — the watcher batches by ticker."""

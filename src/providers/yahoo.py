@@ -15,7 +15,7 @@ open interest and implied vol, but no greeks.
 import logging
 import math
 import re
-from datetime import datetime
+from datetime import date, datetime
 
 import yfinance as yf
 
@@ -211,6 +211,13 @@ class YahooFinanceProvider(BaseProvider):
         
         return bars
     
+    async def get_split_dates(self, symbol: str) -> list[date]:
+        """Ex-dates of the symbol's past stock splits, oldest first."""
+        splits = await run_blocking(
+            lambda: yf.Ticker(symbol).splits, timeout=25.0,
+        )
+        return [ts.date() for ts in splits.index]
+
     async def get_fundamentals(self, symbol: str) -> Fundamentals:
         return await run_blocking(self._get_fundamentals_sync, symbol)
     
