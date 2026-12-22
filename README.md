@@ -788,10 +788,10 @@ Manage at `/admin/contexts`. Every chat (group or DM) can have its own:
 
 ### Auto-registration
 
-Groups auto-register a stub policy on the first message the bot sees there (so they show up in the admin list, ready to edit). DMs don't auto-register — they fall back to `default:dm` unless you explicitly add them.
+Groups auto-register a policy on the first message the bot sees there (so they show up in the admin list, ready to edit). DMs don't auto-register — they fall back to `default:dm` unless you explicitly add them.
 
 Two protected default rows always exist:
-- `default:group` — applies to any group without an explicit policy
+- `default:group` — copied to each new group when it registers; later edits to it don't reach groups already registered
 - `default:dm` — applies to any DM without an explicit policy
 
 ### Modes
@@ -804,7 +804,7 @@ Two protected default rows always exist:
 
 Gating is by canonical command name, so allowing `price` automatically allows `!p`, `!pr`, `$`. Bot tools are filtered before the request is built. MCP discovery and invocation enforce the same server policy at call time.
 
-New and auto-registered contexts start with an empty MCP allow-list. Existing
+New contexts start with an empty MCP allow-list, unless `default:group` says otherwise. Existing
 contexts retain their stored access mode. The context editor separates the
 schemas charged on every writer round (native tools plus the fixed broker) from
 the detailed MCP catalog loaded after discovery. Server selections are ignored
