@@ -20,6 +20,7 @@ import pytest
 from src.commands.ask_command import (
     AskCommand,
     _adaptive_response_overrides,
+    _recent_turns_text,
     _strip_addressee_leak,
     _strip_meta_leak,
     _wants_extended_response,
@@ -1156,3 +1157,38 @@ async def test_second_bot_sees_chatter_and_the_first_bots_answer(busy_room):
     tail = llm.calls[1][-1]["content"]
     assert "tariffs are back" in tail
     assert "] done" in tail  # Sigil's reply
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["research", "tool_bot"])
+async def test_model_that_runs_the_tools_sees_the_previous_exchange(tmp_path, mode):
+    writer = _CapturingLLM()
+    seen = []
+
+    async def think(question, *, context, **_kwargs):
+        seen.append(context)
+        return "notes"
+
+    tool_model = SimpleNamespace(status=lambda: {"ready": True}, think=think)
+    history = ConversationHistory(db_path=str(tmp_path / "h.db"))
+    ask = AskCommand(writer, history, llm_factory=SimpleNamespace(
+        get_writer=lambda _id: writer, get_deep_think=lambda _id: tool_model,
+        get_tool_bot=lambda _id: tool_model,
+    ))
+    bot = Bot(id=1, slug="sigil", display_name="Sigil", deep_think_mode=mode)
+    await history.append("group:group-1", "user", "price of NVDA?", bot_id=1)
+    await history.append("group:group-1", "assistant", "x" * 5000, bot_id=1)
+
+    await ask.execute(_ask_ctx("and when does it report?", bot=bot))
+
+    assert "price of NVDA?" in seen[0]
+    assert "x" * 700 not in seen[0]
+    assert seen[0].index("price of NVDA?") < seen[0].index("and when does it report?")
+
+
+def test_recent_turns_text_drops_replayed_image_bytes():
+    prior = [{"role": "user", "content": [
+        {"type": "text", "text": "look"},
+        {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}},
+    ]}]
+    assert _recent_turns_text(prior) == "user: look"

@@ -912,8 +912,12 @@ class DeepThinkClient:
         # Cap context to budget. Hard cut at the boundary so a runaway writer
         # stuffing the entire chat history can't push the deep model into a
         # 100k-token bill. Kept simple — char count, not tokens.
-        if context and len(context) > cfg["context_max_chars"]:
-            context = context[: cfg["context_max_chars"]] + "\n\n[…context truncated by budget…]"
+        # The end is kept: callers put memories, the reply target and the
+        # current message after the older room chatter.
+        budget = cfg["context_max_chars"]
+        if context and len(context) > budget:
+            kept = context[-budget:] if budget > 0 else ""
+            context = f"[…earlier context truncated by budget…]\n\n{kept}"
 
         # Same tool kit the writer has (filtered by the same policy), with
         # deep_think itself excluded so it can't recurse on itself.

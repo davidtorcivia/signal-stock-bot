@@ -398,3 +398,34 @@ async def test_tool_bot_unavailable_stub_is_injected_not_gated():
     tail = str(captured["messages"][-1]["content"])
     assert "tool_bot unavailable" in tail
     assert "research_handoff" in tail
+
+
+# ──────────────────────────────────────────────────────────────────
+# think(): context budget and daily caps
+# ──────────────────────────────────────────────────────────────────
+
+
+@pytest.fixture
+def answering_client(store: SettingsStore):
+    """A ready client that records the prompt instead of calling out."""
+    client = ToolBotClient(store, bot_id=1)
+    client.prompts = []
+
+    async def fake_loop(messages, **_kwargs):
+        client.prompts.append(messages[-1]["content"])
+        return "notes", [], 0, 0
+
+    client._run_tool_loop = fake_loop
+    return client
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("budget,kept", [("20", True), ("0", False)])
+async def test_over_long_context_loses_its_start(
+    store, answering_client, budget, kept,
+):
+    store.set("deep_think_context_max_chars", budget)
+    await answering_client.think("q", context="old chatter " * 50 + "peanut allergy")
+    prompt = answering_client.prompts[0]
+    assert ("peanut allergy" in prompt) is kept
+    assert prompt.count("old chatter") <= 1

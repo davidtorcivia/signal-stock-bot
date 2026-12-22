@@ -396,6 +396,22 @@ def _context_prompt_for(ctx) -> Optional[str]:
     return None
 
 
+def _recent_turns_text(prior: list[dict], turns: int = 6, chars: int = 600) -> str:
+    """The last few history turns as plain text, each clipped to `chars`."""
+    lines = []
+    for turn in prior[-turns:]:
+        content = turn.get("content") or ""
+        if isinstance(content, list):  # replayed images: keep the text part
+            content = " ".join(
+                part.get("text") or "" for part in content
+                if part.get("type") == "text"
+            )
+        if len(content) > chars:
+            content = content[:chars] + "…"
+        lines.append(f"{turn.get('role')}: {content}")
+    return "\n".join(lines)
+
+
 class AskCommand(BaseCommand):
     name = "ask"
     aliases = ["a"]
@@ -3876,6 +3892,13 @@ class AskCommand(BaseCommand):
                 )
                 use_tool_bot_mode = False
 
+            # The model that runs the tools in these modes never sees
+            # `messages`, so give it the last few turns to resolve follow-ups.
+            research_input = "\n\n".join(filter(None, [
+                _wrap_xml("conversation_history", _recent_turns_text(prior)),
+                current_user_content,
+            ]))
+
             typing_handler = self._handler_for_ctx(ctx)
             if use_tool_bot_mode and typing_handler is not None:
                 async with typing_handler.typing_indicator(
@@ -3884,7 +3907,7 @@ class AskCommand(BaseCommand):
                     answer = await self._run_tool_bot_handoff(
                         ctx=ctx,
                         question=question,
-                        research_input=current_user_content,
+                        research_input=research_input,
                         messages=messages,
                         attachments=attachments,
                         user_hash=user_hash,
@@ -3895,7 +3918,7 @@ class AskCommand(BaseCommand):
                 answer = await self._run_tool_bot_handoff(
                     ctx=ctx,
                     question=question,
-                    research_input=current_user_content,
+                    research_input=research_input,
                     messages=messages,
                     attachments=attachments,
                     user_hash=user_hash,
@@ -3909,7 +3932,7 @@ class AskCommand(BaseCommand):
                     answer = await self._run_research_handoff(
                         ctx=ctx,
                         question=question,
-                        research_input=current_user_content,
+                        research_input=research_input,
                         messages=messages,
                         attachments=attachments,
                         user_hash=user_hash,
@@ -3919,7 +3942,7 @@ class AskCommand(BaseCommand):
                 answer = await self._run_research_handoff(
                     ctx=ctx,
                     question=question,
-                    research_input=current_user_content,
+                    research_input=research_input,
                     messages=messages,
                     attachments=attachments,
                     user_hash=user_hash,
