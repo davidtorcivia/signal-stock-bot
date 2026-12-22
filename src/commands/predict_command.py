@@ -706,10 +706,14 @@ class PredictionsCommand(BaseCommand):
             matches = [
                 (label, r) for label, r in people
                 if label.strip(".").lower() == wanted
-            ] or [
-                (label, r) for label, r in people
-                if (r["label"] or "").strip(".").lower() == wanted
             ]
+            if not matches and not (
+                self.name_registry is not None and self.name_registry.is_taken(wanted)
+            ):
+                matches = [
+                    (label, r) for label, r in people
+                    if (r["label"] or "").strip(".").lower() == wanted
+                ]
             if not matches:
                 known = ", ".join(sorted({label for label, _ in people}))
                 return CommandResult.error(

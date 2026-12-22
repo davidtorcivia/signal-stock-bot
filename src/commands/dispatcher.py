@@ -124,6 +124,12 @@ _NOT_ABOUT_A_SYMBOL = frozenset({
     "ask", "help", "iching", "name", "numerology", "predictions", "tarot",
 })
 
+# What makes "!predict this ..." about a stock: "this closes above 300", but
+# not "this winter will be the warmest ever".
+_STOCK_CLAIM = re.compile(
+    r"\b(above|below|over|under|clos\w+|hits?|reach\w*|trad\w+)\b|[$%<>]", re.IGNORECASE,
+)
+
 
 class CommandDispatcher:
     """
@@ -902,7 +908,9 @@ class CommandDispatcher:
             return CommandResult.error(msg)
 
         # "!chart it" means the last ticker; "!name That Guy" doesn't.
-        if handler.name not in _NOT_ABOUT_A_SYMBOL:
+        if handler.name not in _NOT_ABOUT_A_SYMBOL and (
+            handler.name != "predict" or _STOCK_CLAIM.search(" ".join(args))
+        ):
             args = await self._resolve_context(sender, args)
 
         # Gate on context policy (gate by canonical handler.name so aliases

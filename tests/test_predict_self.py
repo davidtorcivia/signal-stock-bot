@@ -1022,6 +1022,59 @@ async def test_a_reused_name_shows_only_the_person_who_has_it_now(store, tmp_pat
     assert "David's open predictions" in shown and "made as Dave" in shown
 
     await names.set_name("Dave", phone=second)
+    shown = await _run(PredictionsCommand, store, "Dave", names=names)
+    assert "No predictions here from Dave" in shown and "made as Dave" not in shown
     await _predict(store, second, "by the new Dave")
     shown = await _run(PredictionsCommand, store, "Dave", sender=second, names=names)
     assert "by the new Dave" in shown and "made as Dave" not in shown
+
+
+async def test_two_accounts_are_one_voter(tmp_path):
+    from src.users import NameRegistry
+    names = NameRegistry(str(tmp_path / "names.db"))
+    store = PredictionStore(str(tmp_path / "p.db"), name_registry=names)
+    pred_id = await _predict(store, "dave-1")
+    for account in ("dave-1", "dave-2"):
+        await names.set_name("Dave", phone=account)
+    for account in ("tay-1", "tay-2"):
+        await names.set_name("Tay", phone=account)
+
+    async def vote(who, verdict="right"):
+        return await store.vote_to_resolve(
+            pred_id, voter_user_hash=hash_phone(who), verdict=verdict,
+        )
+
+    assert (await vote("dave-2"))["status"] == "self_vote"
+    assert (await vote("tay-1"))["status"] == "voted"
+    assert (await vote("tay-2"))["status"] == "voted"
+    assert (await vote("someone else"))["status"] == "resolved"
+
+
+async def test_predict_this_is_a_stock_only_in_a_stock_claim():
+    """"!predict this winter ..." after "!price AAPL" logged "AAPL winter ..."."""
+    from types import SimpleNamespace
+    from src.commands.base import BaseCommand, CommandResult
+    from src.commands.dispatcher import CommandDispatcher
+
+    class Predict(BaseCommand):
+        name, description, usage = "predict", "", ""
+
+        async def execute(self, ctx):
+            return CommandResult.ok(" ".join(ctx.args))
+
+    class Remembered:
+        async def get_context(self, user_hash):
+            return SimpleNamespace(last_symbol="AAPL")
+
+        async def update_context(self, *args, **kwargs):
+            pass
+
+    dispatcher = CommandDispatcher(context_manager=Remembered())
+    dispatcher.register(Predict())
+    for typed, logged in {
+        "this winter is the warmest ever by March 1": "this winter is the warmest ever by March 1",
+        "it snows by Friday": "it snows by Friday",
+        "it closes above 300 by Friday": "AAPL closes above 300 by Friday",
+    }.items():
+        result = await dispatcher.dispatch(sender="u", message=f"!predict {typed}", group_id="g")
+        assert result.text == logged

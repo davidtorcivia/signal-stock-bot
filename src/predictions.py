@@ -29,6 +29,7 @@ from __future__ import annotations
 import logging
 import time
 from dataclasses import dataclass
+from collections import Counter
 from pathlib import Path
 from typing import Optional
 
@@ -410,7 +411,7 @@ class PredictionStore:
                         "status": "not_pending",
                         "predictor_label": predictor_label,
                     }
-                if voter_user_hash == predictor_hash and not is_admin:
+                if self.person(voter_user_hash) == self.person(predictor_hash) and not is_admin:
                     await db.rollback()
                     return {
                         "status": "self_vote",
@@ -451,15 +452,16 @@ class PredictionStore:
                     (pred_id, voter_user_hash, verdict, note, time.time()),
                 )
 
-                # Count distinct voters per verdict for THIS prediction.
+                # One vote per person: the latest from any of their accounts.
                 cursor = await db.execute(
-                    """SELECT verdict, COUNT(*) FROM resolution_votes
+                    """SELECT voter_user_hash, verdict FROM resolution_votes
                        WHERE prediction_id = ?
-                       GROUP BY verdict""",
+                       ORDER BY created_at""",
                     (pred_id,),
                 )
-                tally = dict(await cursor.fetchall())
-                agreeing = tally.get(verdict, 0)
+                votes = {self.person(h): v for h, v in await cursor.fetchall()}
+                tally = Counter(votes.values())
+                agreeing = tally[verdict]
 
                 if agreeing >= self.RESOLUTION_VOTE_THRESHOLD:
                     await db.execute(

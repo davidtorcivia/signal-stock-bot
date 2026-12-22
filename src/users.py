@@ -120,6 +120,9 @@ class NameRegistry:
             return [user_hash]
         return [h for h, n in self._cache.items() if (n or "").lower() == name]
 
+    def is_taken(self, name: str) -> bool:
+        return name.lower() in {(n or "").lower() for n in self._cache.values()}
+
     def canonical_hash(self, user_hash: str) -> str:
         """Collapse one person's several hashes onto their oldest one.
 
