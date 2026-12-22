@@ -50,6 +50,10 @@ class CommandContext:
     # the reactor's one-sentence justification so the writer model can decide
     # whether the inferred intent was actually right (and bail if not).
     implicit_reason: Optional[str] = None
+    # True when an ordinary message to the bot was turned into this !ask,
+    # rather than someone typing the command. Subcommand words then mean
+    # what they mean in conversation ("forget it").
+    routed_from_chat: bool = False
     # Set when this command was invoked by an automated worker rather than
     # a real user message — currently the trading cron uses "cron". The
     # portfolio tool handler reads this to tag trades with their actual

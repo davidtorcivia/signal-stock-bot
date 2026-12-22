@@ -2886,15 +2886,19 @@ class AskCommand(BaseCommand):
         context_key = ctx.context_key()
         is_group = ctx.group_id is not None
 
-        # The reset/clear/forget subcommand is only valid when the user
-        # explicitly invoked !ask. For implicit asks (reactor-triggered
-        # spontaneous replies), the user's message could legitimately
-        # start with any of these words ("Reset the alarms", "Clear the
-        # table") — we must not interpret it as a history wipe.
-        if (
-            ctx.args
-            and ctx.args[0].lower() in ("reset", "clear", "forget")
-            and not getattr(ctx, "implicit_reason", None)
+        # The reset/clear/forget subcommand has to be the whole command, and
+        # typed as one. Ordinary messages start with these words all the
+        # time ("forget it", "clear skies tomorrow?"), so talking to the bot
+        # only wipes history with the single word "reset", and a spontaneous
+        # reply never does.
+        subcommand = " ".join(ctx.args).lower()
+        if not ctx.implicit_reason and (
+            subcommand == "reset"
+            or (
+                not ctx.routed_from_chat
+                and subcommand
+                in ("clear", "forget", "reset history", "clear history")
+            )
         ):
             removed = await self.history.clear(context_key)
             return CommandResult.ok(f"Cleared {removed} conversation turn(s).")

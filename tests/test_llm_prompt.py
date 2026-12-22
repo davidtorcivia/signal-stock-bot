@@ -28,6 +28,8 @@ from src.commands.ask_command import (
     STALENESS_THRESHOLD_SECONDS,
 )
 from src.commands.base import CommandContext
+from src.commands.dispatcher import CommandDispatcher
+from src.contexts.policy import ContextPolicy
 from src.bots.models import Bot
 from src.llm.client import DEFAULT_SYSTEM_PROMPT, LLMError
 from src.llm.history import ConversationHistory, format_history_timestamp
@@ -1245,3 +1247,33 @@ async def test_every_portfolio_tool_the_model_is_offered_has_a_handler():
             _calls(name)["tool_calls"][0], messages, _ask_ctx("x"), [], tools=tools,
         )
         assert "unknown tool" not in messages[0]["content"], name
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("message,wipes", [
+    ("!ask reset", True),
+    ("!ask clear history", True),
+    ("!ask forget", True),
+    ("@Sigil reset", True),
+    ("!ask forget about TSLA, how is AAPL?", False),
+    ("@Sigil forget it", False),
+    ("@Sigil forget", False),
+    ("@Sigil clear skies tomorrow you think?", False),
+])
+async def test_only_a_reset_command_wipes_history(tmp_path, message, wipes):
+    history = ConversationHistory(db_path=str(tmp_path / "h.db"))
+    await history.append("group:g", "user", "earlier question", bot_id=1)
+    ask = AskCommand(_CapturingLLM(), history)
+    dispatcher = CommandDispatcher(bot_name="Sigil", ask_command=ask)
+    dispatcher.register(ask)
+
+    result = await dispatcher.dispatch(
+        "+15551234123", message, group_id="g", mentioned="@" in message,
+        policy=ContextPolicy(id=None, kind="group", key="g", llm_intent=True),
+    )
+
+    assert result.text == (
+        "Cleared 1 conversation turn(s)." if wipes else "done"
+    )
+    kept = [t["content"] for t in await history.load("group:g")]
+    assert ("earlier question" in kept) is not wipes

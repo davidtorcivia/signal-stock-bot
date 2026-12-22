@@ -550,6 +550,7 @@ async def test_answer_secondary_skips_user_turn_and_sends_from_own_phone():
     ask_obj.execute.assert_awaited_once()
     ctx = ask_obj.execute.call_args.args[0]
     assert ctx.persist_user_turn is False
+    assert ctx.routed_from_chat is True
     assert ctx.bot.slug == "artaud"
     assert ctx.command == "ask"
     # Sent from Artaud's own handler (its phone), not Sigil's.

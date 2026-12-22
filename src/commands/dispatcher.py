@@ -645,6 +645,7 @@ class CommandDispatcher:
                     quote_author=quote_author,
                     quote_timestamp=quote_timestamp,
                     message_timestamp=target_timestamp,
+                    routed_from_chat=True,
                     inbound_images=inbound_images or [],
                     inbound_audio=inbound_audio or [],
                 )

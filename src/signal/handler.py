@@ -1707,6 +1707,7 @@ class SignalHandler:
                 quote_timestamp=quote_timestamp,
                 message_timestamp=message_timestamp,
                 persist_user_turn=False,
+                routed_from_chat=True,
                 # Media reaches every addressed bot, not just the primary:
                 # "@Sigil @Artaud what do you two make of this?" with a
                 # photo or a voice note should mean both of them saw it.
