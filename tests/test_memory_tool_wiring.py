@@ -142,3 +142,34 @@ async def test_near_duplicate_add_keeps_the_corrected_text(tmp_path):
         context_id=7, subject_key="free:david", bot_id=3,
     )
     assert [r["content"] for r in rows] == [fact.format(400)]
+
+
+@pytest.mark.asyncio
+async def test_preamble_leaves_room_for_the_speaker(tmp_path):
+    """The bot's own notes pile up without limit; they must not push out
+    what it knows about the person talking, nor its own identity."""
+    from src.database import hash_phone
+    from src.memory import SUBJECT_CONTEXT, SUBJECT_SELF, build_preamble
+
+    store = MemoryStore(db_path=str(tmp_path / "m.db"))
+    speaker = hash_phone("+15550001111")
+
+    async def add(key, kind, content):
+        await store.add(context_id=7, subject_key=key, subject_label="x",
+                        kind=kind, content=content, bot_id=3)
+
+    await add(SUBJECT_SELF, "identity", "is a retired pit trader")
+    for i in range(35):
+        await add(SUBJECT_SELF, "event", f"called ticker{i} up")
+        await add(SUBJECT_CONTEXT, "fact", f"room habit{i}")
+    for i in range(12):
+        await add(speaker, "fact", f"owns gadget{i}")
+
+    preamble = await build_preamble(
+        memory_store=store, context_id=7, sender_phone="+15550001111",
+        sender_user_hash=speaker, sender_label="David", bot_id=3,
+    )
+    assert "retired pit trader" in preamble
+    assert "ticker34" in preamble and "ticker0 " not in preamble
+    assert preamble.count("owns gadget") == 12
+    assert preamble.count("\n  - ") <= 30
