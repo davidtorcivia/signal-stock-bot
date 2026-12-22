@@ -198,6 +198,47 @@ async def test_relative_og_image_dropped(monkeypatch):
     assert image is None
 
 
+# ── page metadata ──────────────────────────────────────────────────────────
+
+async def _snippet(monkeypatch, html: str):
+    exp = RichLinkExpander()
+
+    async def fake_session():
+        return _Session(_Resp(
+            headers={"Content-Type": "text/html"}, body=html.encode(),
+        ))
+
+    monkeypatch.setattr(exp, "_get_session", fake_session)
+    return await exp._fetch("https://news.test/s")
+
+
+@pytest.mark.asyncio
+async def test_headline_is_not_cut_at_an_apostrophe(monkeypatch):
+    assert await _snippet(monkeypatch, (
+        '<head><meta property="og:title" content="Tesla\'s stock\n plunges 12%">'
+        """<meta property='og:description' content='The "worst" day'></head>"""
+    )) == "Tesla's stock plunges 12% — The \"worst\" day (https://news.test/s)"
+
+
+@pytest.mark.asyncio
+async def test_content_first_tags_and_entities_are_read(monkeypatch):
+    """...and a </head> inside a script doesn't end the search early."""
+    assert await _snippet(monkeypatch, (
+        '<head><title>Site chrome</title><script>x = "</head>"</script>'
+        '<meta content="It&#8217;s over &mdash; &amp;amp;" property="og:title">'
+        '<meta content="First" name="description" property="og:description">'
+        '<meta content="Second" property="og:description"></head>'
+    )) == "It\u2019s over \u2014 &amp; — First (https://news.test/s)"
+
+
+@pytest.mark.asyncio
+async def test_page_title_is_the_fallback(monkeypatch):
+    assert await _snippet(monkeypatch, (
+        "<head><title>AT&amp;T\n &#x27;soars&#x27;</title></head>"
+        "<body><svg><title>icon</title></svg></body>"
+    )) == "AT&T 'soars' (https://news.test/s)"
+
+
 # ── composite ──────────────────────────────────────────────────────────────
 
 @pytest.mark.asyncio

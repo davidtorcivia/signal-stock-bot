@@ -25,9 +25,12 @@ import ipaddress
 import logging
 import re
 import time
+from html.parser import HTMLParser
 from typing import Optional
 
 import aiohttp
+
+from ..executor import run_blocking
 
 logger = logging.getLogger(__name__)
 
@@ -104,27 +107,50 @@ USER_AGENT = (
     "+https://github.com/davidtorcivia/signal-stock-bot)"
 )
 
-_OG_TITLE_RE = re.compile(
-    r"<meta[^>]*?(?:property|name)=[\"']og:title[\"'][^>]*?content=[\"']([^\"']+)[\"']",
-    re.IGNORECASE | re.DOTALL,
-)
-_OG_DESC_RE = re.compile(
-    r"<meta[^>]*?(?:property|name)=[\"']og:description[\"'][^>]*?content=[\"']([^\"']+)[\"']",
-    re.IGNORECASE | re.DOTALL,
-)
-_OG_IMAGE_RE = re.compile(
-    r"<meta[^>]*?(?:property|name)=[\"']og:image(?::url)?[\"'][^>]*?content=[\"']([^\"']+)[\"']",
-    re.IGNORECASE | re.DOTALL,
-)
-_OG_SITE_RE = re.compile(
-    r"<meta[^>]*?(?:property|name)=[\"']og:site_name[\"'][^>]*?content=[\"']([^\"']+)[\"']",
-    re.IGNORECASE | re.DOTALL,
-)
-_DESC_RE = re.compile(
-    r"<meta[^>]*?name=[\"']description[\"'][^>]*?content=[\"']([^\"']+)[\"']",
-    re.IGNORECASE | re.DOTALL,
-)
-_TITLE_RE = re.compile(r"<title[^>]*>([^<]+)</title>", re.IGNORECASE | re.DOTALL)
+
+class _EndOfHead(Exception):
+    pass
+
+
+class _MetaParser(HTMLParser):
+    """Collects <meta> property/name -> content, the first of each winning,
+    and the text of the <title> tag."""
+
+    def __init__(self):
+        super().__init__()
+        self.meta: dict[str, str] = {}
+        self.title = ""
+        self._in_title = False
+
+    def handle_starttag(self, tag, attrs):
+        self._in_title = tag == "title" and not self.title
+        if tag != "meta":
+            return
+        attrs = dict(attrs)
+        content = " ".join((attrs.get("content") or "").split())
+        for key in (attrs.get("property"), attrs.get("name")):
+            if key and content:
+                self.meta.setdefault(key.strip().lower(), content)
+
+    def handle_data(self, data):
+        if self._in_title:
+            self.title = " ".join((self.title + data).split())
+
+    def handle_endtag(self, tag):
+        self._in_title = False
+        # A "</head>" inside a script string doesn't get here.
+        if tag == "head":
+            raise _EndOfHead
+
+
+def _parse_meta(body: str) -> tuple[dict[str, str], str]:
+    """`(meta, title)` from the page's <head>."""
+    parser = _MetaParser()
+    try:
+        parser.feed(body)
+    except _EndOfHead:
+        pass
+    return parser.meta, parser.title
 
 
 def _should_skip(url: str) -> bool:
@@ -147,18 +173,6 @@ def _should_skip(url: str) -> bool:
         if host.endswith("." + skip):
             return True
     return False
-
-
-def _decode_entities(s: str) -> str:
-    """Decode the handful of HTML entities that show up in og: tags."""
-    return (
-        s.replace("&amp;", "&")
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&quot;", '"')
-        .replace("&#39;", "'")
-        .replace("&apos;", "'")
-    )
 
 
 def _truncate(s: str, n: int) -> str:
@@ -288,9 +302,8 @@ class RichLinkExpander:
     def _format(url: str, site: Optional[str], title: Optional[str], desc: Optional[str]) -> Optional[str]:
         if not (title or desc):
             return None
-        title = _truncate(_decode_entities(title), MAX_TITLE_LEN) if title else ""
-        desc = _truncate(_decode_entities(desc), MAX_DESC_LEN) if desc else ""
-        site = _decode_entities(site).strip() if site else ""
+        title = _truncate(title, MAX_TITLE_LEN) if title else ""
+        desc = _truncate(desc, MAX_DESC_LEN) if desc else ""
         head = f"[{site}] {title}" if site and title else (title or site)
         if head and desc:
             return f"{head} — {desc} ({url})"
@@ -329,6 +342,11 @@ class RichLinkExpander:
                     if read >= MAX_BODY_BYTES:
                         break
                 body = b"".join(chunks).decode("utf-8", errors="replace")
+            # Off the event loop: a page that never closes its <head> is
+            # parsed whole.
+            meta, page_title = await run_blocking(
+                _parse_meta, body, timeout=FETCH_TIMEOUT,
+            )
         except (asyncio.TimeoutError, aiohttp.ClientError) as e:
             logger.debug(f"Rich link fetch failed for {url}: {e}")
             self._cache_set(url, (None, None))
@@ -338,21 +356,13 @@ class RichLinkExpander:
             self._cache_set(url, (None, None))
             return None, None
 
-        title_match = _OG_TITLE_RE.search(body) or _TITLE_RE.search(body)
-        desc_match = _OG_DESC_RE.search(body) or _DESC_RE.search(body)
-        site_match = _OG_SITE_RE.search(body)
-        image_match = _OG_IMAGE_RE.search(body)
-
         formatted = self._format(
             url,
-            site_match.group(1) if site_match else None,
-            title_match.group(1) if title_match else None,
-            desc_match.group(1) if desc_match else None,
+            meta.get("og:site_name"),
+            meta.get("og:title") or page_title,
+            meta.get("og:description") or meta.get("description"),
         )
-        image_url = (
-            _decode_entities(image_match.group(1)).strip()
-            if image_match else None
-        )
+        image_url = meta.get("og:image") or meta.get("og:image:url")
         if image_url and not image_url.lower().startswith(("http://", "https://")):
             image_url = None  # relative/data: og:image — not worth resolving
         self._cache_set(url, (formatted, image_url))
