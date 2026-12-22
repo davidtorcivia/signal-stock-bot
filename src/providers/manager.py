@@ -10,7 +10,7 @@ import asyncio
 import logging
 import time
 from typing import Optional
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 
 from .base import (
     BaseProvider,
@@ -32,6 +32,31 @@ logger = logging.getLogger(__name__)
 # Retry configuration
 MAX_RETRIES = 2
 BASE_DELAY_SECONDS = 0.5
+
+
+def _trim_to_period(bars: list[HistoricalBar], period: str) -> list[HistoricalBar]:
+    """Drop bars older than `period`. The fallback providers size requests
+    by bar count and can return more than was asked for, and a chart's
+    percentage is measured from its first bar.
+
+    Short periods count sessions, not calendar days, or a 1d chart would
+    be empty at the weekend. Compares dates because some providers'
+    timestamps carry a timezone and others don't.
+    """
+    if not bars:
+        return bars
+    today = datetime.now().date()
+    sessions = {"1d": 1, "5d": 5}.get(period)
+    days = {"1mo": 31, "3mo": 92, "6mo": 183, "1y": 366, "5y": 5 * 366}.get(period)
+    if sessions:
+        cutoff = sorted({b.timestamp.date() for b in bars})[-sessions:][0]
+    elif period == "ytd":
+        cutoff = date(today.year, 1, 1)
+    elif days:
+        cutoff = today - timedelta(days=days)
+    else:
+        return bars
+    return [b for b in bars if b.timestamp.date() >= cutoff] or bars
 
 
 class ProviderManager:
@@ -239,6 +264,8 @@ class ProviderManager:
                 logger.debug(f"Trying {provider.name} for historical: {symbol}")
                 bars = await self._call_provider(provider, 'get_historical', symbol, period, interval)
                 self._clear_rate_limit(provider)
+                if provider.name != "yahoo":  # Yahoo honours the period itself
+                    bars = _trim_to_period(bars, period)
                 
                 # Cache successful result
                 if self._enable_cache and self._cache:

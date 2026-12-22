@@ -159,19 +159,17 @@ class TwelveDataProvider(BaseProvider):
         interval: str = "1d"
     ) -> list[HistoricalBar]:
         """Get historical time series data."""
-        # Map period to outputsize
-        period_to_size = {
-            '1d': 390,   # Intraday minutes
-            '5d': 5,
-            '1w': 7,
-            '1mo': 30,
-            '3mo': 90,
-            '6mo': 180,
-            '1y': 365,
-            'ytd': 252,
-            '5y': 1260,
-            'max': 5000,
-        }
+        # outputsize counts bars, so it takes both the trading days in the
+        # period and the bars in a 6.5h trading day.
+        trading_days = {
+            '1d': 1, '5d': 5, '1w': 5, '1mo': 21, '3mo': 63, '6mo': 126,
+            '1y': 252, 'ytd': 252, '5y': 1260, 'max': 5000,
+        }.get(period, 21)
+        bars_per_day = {
+            '1m': 390, '5m': 78, '15m': 26, '30m': 13, '60m': 7, '1h': 7,
+            '1wk': 52 / 252, '1mo': 12 / 252,
+        }.get(interval, 1)
+        outputsize = min(5000, max(1, round(trading_days * bars_per_day)))
         
         # Map interval
         interval_map = {
@@ -187,7 +185,6 @@ class TwelveDataProvider(BaseProvider):
         }
         
         td_interval = interval_map.get(interval, '1day')
-        outputsize = period_to_size.get(period, 30)
         
         data = await self._request('time_series', {
             'symbol': symbol.upper(),
