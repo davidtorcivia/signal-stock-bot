@@ -436,9 +436,11 @@ def _register_dashboard_routes(
                     _apply_settings_form(settings_store, request.form)
                     saved = True
                 except ValueError as e:
-                    error = str(e)
+                    error = f"{e}. Nothing was saved."
 
         values = _collect_setting_values(settings_store)
+        if error:
+            _show_submitted(values, request.form)
         return render_template(
             "settings.html",
             values=values,
@@ -585,6 +587,17 @@ LLM_DEFAULTS = {
 }
 
 
+_NOTHING_SAVED = "Nothing was saved. API keys have to be typed again."
+
+
+def _show_submitted(values: dict, form) -> None:
+    """Put what was just typed back on a page that is showing an error, so
+    the corrected save doesn't restore the old text. API keys stay blank."""
+    for key in values:
+        if key in form and not _is_secret_key(key):
+            values[key] = form.get(key)
+
+
 def _register_llm_routes(bp: Blueprint, *, settings_store: SettingsStore) -> None:
     @bp.route("/llm", methods=["GET", "POST"])
     @admin_required
@@ -600,7 +613,7 @@ def _register_llm_routes(bp: Blueprint, *, settings_store: SettingsStore) -> Non
                     _apply_llm_form(settings_store, request.form)
                     saved = True
                 except ValueError as e:
-                    error = str(e)
+                    error = f"{e}. {_NOTHING_SAVED}"
 
         values = {}
         for key in LLM_KEYS:
@@ -613,6 +626,8 @@ def _register_llm_routes(bp: Blueprint, *, settings_store: SettingsStore) -> Non
         values["deep_think_api_key"] = ""
         jev_api_key_set = bool(values.get("jev_api_key"))
         values["jev_api_key"] = ""
+        if error:
+            _show_submitted(values, request.form)
 
         return render_template(
             "llm.html",
@@ -627,7 +642,8 @@ def _register_llm_routes(bp: Blueprint, *, settings_store: SettingsStore) -> Non
 
 def _apply_llm_form(store: SettingsStore, form) -> None:
     """Persist LLM form values with schema-aware coercion."""
-    import json
+    # Validate everything before writing anything: no partial saves.
+    updates: dict[str, object] = {}
 
     bool_keys = {
         "jev_enabled",
@@ -674,7 +690,7 @@ def _apply_llm_form(store: SettingsStore, form) -> None:
             # Same masked-input pattern for both API keys.
             submitted = form.get(key, "").strip()
             if submitted:
-                store.set(key, submitted)
+                updates[key] = submitted
             continue
 
         raw = form.get(key, "").strip()
@@ -683,14 +699,14 @@ def _apply_llm_form(store: SettingsStore, form) -> None:
             _validate_outbound_base_url(key, raw)
 
         if key in bool_keys:
-            store.set(key, raw.lower() in ("1", "true", "yes", "on"))
+            updates[key] = raw.lower() in ("1", "true", "yes", "on")
             continue
 
         if key in int_keys:
             if not raw:
                 continue
             try:
-                store.set(key, int(raw))
+                updates[key] = int(raw)
             except ValueError:
                 raise ValueError(f"{key} must be an integer") from None
             continue
@@ -699,7 +715,7 @@ def _apply_llm_form(store: SettingsStore, form) -> None:
             if not raw:
                 continue
             try:
-                store.set(key, float(raw))
+                updates[key] = float(raw)
             except ValueError:
                 raise ValueError(f"{key} must be a number") from None
             continue
@@ -713,11 +729,14 @@ def _apply_llm_form(store: SettingsStore, form) -> None:
                     raise ValueError(f"{key} is not valid JSON: {e.msg}") from None
                 if not isinstance(parsed, dict):
                     raise ValueError(f"{key} must be a JSON object (e.g. {{\"key\": \"value\"}})")
-            store.set(key, raw)
+            updates[key] = raw
             continue
 
         # Strings (base URL, model, command name, system prompt)
-        store.set(key, raw)
+        updates[key] = raw
+
+    for key, value in updates.items():
+        store.set(key, value)
 
 
 # ---------------------------------------------------------------------------
@@ -1535,6 +1554,8 @@ def _is_secret_key(key: str) -> bool:
 
 def _apply_settings_form(store: SettingsStore, form) -> None:
     """Persist form values, coercing types per known schema."""
+    # Validate everything before writing anything: no partial saves.
+    updates: dict[str, object] = {}
     for key in ALLOWED_KEYS:
         if key not in form:
             continue
@@ -1546,14 +1567,14 @@ def _apply_settings_form(store: SettingsStore, form) -> None:
             continue
 
         if key == "wsb_indexable":
-            store.set(key, raw.lower() in ("1", "true", "yes", "on"))
+            updates[key] = raw.lower() in ("1", "true", "yes", "on")
             continue
 
         if key in ("user_rate_limit", "max_message_length"):
             if not raw:
                 continue
             try:
-                store.set(key, int(raw))
+                updates[key] = int(raw)
             except ValueError:
                 raise ValueError(f"{key} must be an integer") from None
             continue
@@ -1562,7 +1583,10 @@ def _apply_settings_form(store: SettingsStore, form) -> None:
             _validate_outbound_base_url(key, raw)
 
         # Default: string
-        store.set(key, raw)
+        updates[key] = raw
+
+    for key, value in updates.items():
+        store.set(key, value)
 
 
 # ---------------------------------------------------------------------------

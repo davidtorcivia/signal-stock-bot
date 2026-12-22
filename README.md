@@ -495,7 +495,7 @@ Configure once at `/admin/llm`. All values apply live — no restart.
 | Field | Notes |
 |-------|-------|
 | Enabled | Master on/off |
-| Base URL | Any OpenAI-compatible endpoint (`https://api.openai.com/v1`, `https://openrouter.ai/api/v1`, `https://api.groq.com/openai/v1`, `http://host:11434/v1` for Ollama, etc.) |
+| Base URL | Any OpenAI-compatible endpoint (`https://api.openai.com/v1`, `https://openrouter.ai/api/v1`, `https://api.groq.com/openai/v1`, `http://host.docker.internal:11434/v1` for Ollama on the same machine or `http://<LAN IP>:11434/v1` for another one, etc.). Single-word hostnames are refused |
 | Model | e.g. `gpt-4o-mini`, `anthropic/claude-haiku-4-5` (via OpenRouter), `llama3.1:8b` |
 | API key | Write-only field — once saved, the form shows "configured" and never echoes the value back |
 | Temperature, Max tokens, Timeout | Max tokens is the conversational budget used for ordinary chat |
