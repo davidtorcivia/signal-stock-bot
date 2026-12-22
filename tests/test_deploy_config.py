@@ -19,3 +19,10 @@ def test_container_logs_are_bounded():
         options = service["logging"]["options"]
         assert {"max-size", "max-file"} <= options.keys(), name
     assert "LOG_LEVEL=debug" not in SERVICES["signal-api"]["environment"]
+
+
+def test_core_packages_stay_on_their_major_version():
+    reqs = (ROOT / "requirements.txt").read_text().splitlines()
+    for name in ("flask", "aiohttp", "websockets", "pandas", "numpy", "gunicorn", "mcp"):
+        [line] = [r for r in reqs if r.startswith(f"{name}>=")]
+        assert ",<" in line
