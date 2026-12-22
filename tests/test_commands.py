@@ -2,6 +2,8 @@
 Tests for bot commands.
 """
 
+import asyncio
+
 import pytest
 from datetime import datetime
 from types import SimpleNamespace
@@ -510,3 +512,35 @@ class TestInlineSymbols:
             policy=self.LLM_CHAT,
         )
         assert [(n, a) for n, _, a in seen] == [("price", ["NVDA", "AMD"])]
+
+    @pytest.mark.parametrize("text, symbols", [
+        ("$AAPL, $BTC-USD and $brk.b!", ["AAPL", "BTC-USD", "BRK.B"]),
+        ("up big ($nvda).", ["NVDA"]),
+        ("A$AP Rocky, Ke$ha, $bitcoin, US$5, $$$cash", []),
+    ])
+    def test_only_whole_words_are_symbols(self, d, text, symbols):
+        assert d.extract_inline_symbols(text) == symbols
+
+    @pytest.mark.parametrize("found", [True, False])
+    async def test_failed_lookup_in_group_chatter_is_silent(self, d, seen, found):
+        """...and the reactor only stands down when a quote was posted."""
+        card = CommandResult.ok("card") if found else CommandResult.error("not found")
+        d.register(_Recorder("price", seen, card))
+        d.reactor = SimpleNamespace(maybe_react=AsyncMock())
+        result = await d.dispatch(
+            sender="u", message="oh $hit", group_id="g", target_timestamp=1,
+        )
+        await asyncio.sleep(0)
+        assert result is (card if found else None)
+        d.reactor.maybe_react.assert_awaited_once()
+        assert d.reactor.maybe_react.await_args.kwargs["bot_will_reply"] is found
+
+    @pytest.mark.parametrize("group_id, mentioned", [("g", True), (None, False)])
+    async def test_failed_lookup_is_reported_to_whoever_asked(
+        self, d, seen, group_id, mentioned,
+    ):
+        d.register(_Recorder("price", seen, CommandResult.error("not found")))
+        result = await d.dispatch(
+            sender="u", message="$HIT", group_id=group_id, mentioned=mentioned,
+        )
+        assert result.text.endswith("not found")

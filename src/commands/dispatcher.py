@@ -13,6 +13,7 @@ import re
 import time
 from typing import Any, Optional
 from collections import defaultdict, deque
+from functools import partial
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
@@ -105,8 +106,11 @@ def levenshtein_distance(s1: str, s2: str) -> int:
     return prev_row[-1]
 
 
-# Pattern for inline symbol mentions like $AAPL, $BTC-USD
-SYMBOL_MENTION_PATTERN = re.compile(r'\$([A-Z]{1,5}(?:[-\.][A-Z]{1,5})?)', re.IGNORECASE)
+# Pattern for inline symbol mentions like $AAPL, $BTC-USD. Whole words only, so
+# "A$AP" and "$bitcoin" aren't read as the tickers AP and BITCO.
+SYMBOL_MENTION_PATTERN = re.compile(
+    r'(?<![\w$])\$([A-Z]{1,5}(?:[-\.][A-Z]{1,5})?)(?!\w)', re.IGNORECASE,
+)
 
 # Pattern for "corn" easter egg (Bitcoin insider joke) - whole word only
 CORN_PATTERN = re.compile(r'\bcorn\b', re.IGNORECASE)
@@ -375,6 +379,9 @@ class CommandDispatcher:
                 bot_answers=bool(getattr(policy, "llm_intent", False)),
             )
 
+        # Set when the reactor has to wait for an inline $SYMBOL lookup.
+        react_after_quote = None
+
         # Fire-and-forget emoji reactor (groups only). Runs in parallel with
         # the rest of dispatch — never blocks command execution and never
         # surfaces output. The reactor itself swallows all errors.
@@ -387,16 +394,10 @@ class CommandDispatcher:
             import asyncio
             # bot_will_reply suppresses should_respond inside the reactor
             # when the dispatcher can already tell the message produces a
-            # reply on its own — mention, prefixed command, or inline ticker
-            # (e.g., "$AAPL") which routes to the price command. Without
-            # this, the user gets two replies for one message.
+            # reply on its own — mention or prefixed command. Without this,
+            # the user gets two replies for one message.
             bot_will_reply = (
-                mentioned
-                or message.strip().startswith(self.prefix)
-                or (
-                    self.enable_inline_symbols
-                    and bool(self.extract_inline_symbols(message))
-                )
+                mentioned or message.strip().startswith(self.prefix)
             )
             # Multi-bot routing: hand the reactor the full enabled-bot
             # roster so the should_respond tool can pick which bot
@@ -437,26 +438,34 @@ class CommandDispatcher:
                             f"{getattr(reactor_bot, 'slug', None)} can't hear)"
                         )
                         reactor_bot = with_ears[0]
-            asyncio.create_task(
-                self.reactor.maybe_react(
-                    sender=sender,
-                    message=message,
-                    group_id=group_id,
-                    target_timestamp=target_timestamp,
-                    policy=policy,
-                    bot_will_reply=bot_will_reply,
-                    bot=reactor_bot,
-                    candidate_bots=candidate_bots,
-                    # The reactor's own model is text-only and scores the
-                    # `[voice note, 0:23]` descriptor, not the audio. It
-                    # carries the media so that IF it decides to answer,
-                    # the spontaneous !ask reaches the writer with the
-                    # bytes attached — otherwise an unaddressed voice
-                    # note gets replied to by a bot that never heard it.
-                    inbound_images=inbound_images,
-                    inbound_audio=inbound_audio,
-                )
+            react = partial(
+                self.reactor.maybe_react,
+                sender=sender,
+                message=message,
+                group_id=group_id,
+                target_timestamp=target_timestamp,
+                policy=policy,
+                bot=reactor_bot,
+                candidate_bots=candidate_bots,
+                # The reactor's own model is text-only and scores the
+                # `[voice note, 0:23]` descriptor, not the audio. It
+                # carries the media so that IF it decides to answer,
+                # the spontaneous !ask reaches the writer with the
+                # bytes attached — otherwise an unaddressed voice
+                # note gets replied to by a bot that never heard it.
+                inbound_images=inbound_images,
+                inbound_audio=inbound_audio,
             )
+            if (
+                not bot_will_reply
+                and self.enable_inline_symbols
+                and self.extract_inline_symbols(message)
+            ):
+                # "$AAPL" gets a quote but "oh $hit" gets silence, and only
+                # the lookup can tell them apart.
+                react_after_quote = react
+            else:
+                asyncio.create_task(react(bot_will_reply=bot_will_reply))
 
         # Record group messages for LLM context (only if feature is enabled).
         if self.group_log is not None and group_id:
@@ -579,7 +588,7 @@ class CommandDispatcher:
             if symbols:
                 logger.info(f"Detected inline symbols: {symbols}")
                 # Route to price command
-                return await self._execute_command(
+                result = await self._execute_command(
                     "price", symbols, sender, message, group_id, policy,
                     quote_text=quote_text, quote_author=quote_author,
                     quote_timestamp=quote_timestamp,
@@ -588,7 +597,17 @@ class CommandDispatcher:
                     inbound_images=inbound_images,
                     inbound_audio=inbound_audio,
                 )
-        
+                # Group chatter that only looks like a ticker: nobody asked
+                # the bot, so a failed lookup stays silent.
+                if not is_dm and not mentioned and not result.success:
+                    result = None
+                if react_after_quote is not None:
+                    import asyncio
+                    asyncio.create_task(
+                        react_after_quote(bot_will_reply=result is not None)
+                    )
+                return result
+
         # Try natural language intent parsing
         # In groups: Only triggers if explicitly mentioned
         # In DMs: Can trigger passively if it looks like a query
