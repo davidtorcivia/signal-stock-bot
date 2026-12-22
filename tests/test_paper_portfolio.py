@@ -698,6 +698,10 @@ async def test_reset_wipes_portfolio_state(store):
     await store.buy(CTX, "AAPL", qty=2.0, price=100.0)
     await store.tip(CTX, tipper_user_hash="u1", tipper_label="A", amount=10.0)
     await store.mark_cron_fired(CTX, "open")
+    await store.create_order(
+        CTX, ticker="AAPL", side="buy", kind="limit", trigger_price=90.0,
+        dollars=900.0,
+    )
     ok = await store.reset(CTX)
     assert ok is True
     p = await store.get_portfolio(CTX)
@@ -707,6 +711,8 @@ async def test_reset_wipes_portfolio_state(store):
     assert await store.list_trades(CTX, limit=10) == []
     assert await store.list_tips(CTX, limit=10) == []
     assert await store.cron_fired_today(CTX, "open") is False
+    # A surviving order would later spend the fresh seed.
+    assert await store.list_pending_orders() == []
 
 
 @pytest.mark.asyncio
