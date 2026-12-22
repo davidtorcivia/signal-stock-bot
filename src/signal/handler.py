@@ -1358,8 +1358,15 @@ class SignalHandler:
         quote_author = (
             quote.get("authorNumber")
             or quote.get("author")
+            or quote.get("authorUuid")
             or None
         )
+        # The prompt matches quotes to bots by number, so name a bot by its own.
+        pool = getattr(self.dispatcher, "signal_pool", None)
+        if quote_author and hasattr(pool, "bot_for_uuid"):
+            quoted_bot = pool.bot_for_uuid(quote.get("authorUuid") or quote_author)
+            if quoted_bot is not None and quoted_bot.signal_phone:
+                quote_author = quoted_bot.signal_phone
 
         # Resolve the addressed bot before dispatch. The dispatcher
         # uses `_resolve_bot` to pick a default; what mention-routing

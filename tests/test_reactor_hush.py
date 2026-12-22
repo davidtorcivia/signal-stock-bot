@@ -27,13 +27,16 @@ def _reactor(tmp_path):
 def test_is_hush():
     for t in ["shut up sigil", "Sigil, stop talking", "stfu", "pause",
               "artaud time out", "ok enough", "go away bot", "sigil, pause",
-              "stop sigil", "@Sigil quiet please!", "that\u2019s enough bot"]:
+              "stop sigil", "@Sigil quiet please!", "that\u2019s enough bot",
+              "hey sigil, stop", "sigil stop reacting", "sigil and artaud stop",
+              "ok sigil thats enough", "sigil go to sleep", "sigil quiet down"]:
         assert is_hush(t, ["sigil", "artaud"]), t
     for t in ["what happens when trading is paused for the day",
               "why did the stock stop going up", "can you be quiet?",
               "TSLA looks quiet today, nothing moving at all",
               "my stop got hit", "stop loss hit", "@Sigil trading halt pause",
-              "quiet day", "$TSLA stop hit", "time to sleep"]:
+              "quiet day", "$TSLA stop hit", "time to sleep",
+              "sigil set stop", "stop posting losses sigil"]:
         assert not is_hush(t, ["sigil", "artaud"]), t
 
 

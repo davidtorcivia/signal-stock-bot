@@ -254,9 +254,10 @@ _HUSH_STRONG = re.compile(
 # Words that mean "be quiet" only when they are the whole message, give or
 # take a bot's name: "sigil, pause" yes, "my stop got hit" no.
 _HUSH_WEAK = re.compile(
-    r"(?:(?:please|ok|okay|just|that's|be) )*"
-    r"(?:pause|time ?out|hush|shush|quiet|mute|enough|stop|silence|sleep)"
-    r"(?: (?:now|it|please|already))*"
+    r"(?:(?:please|ok|okay|just|that'?s|be|hey|hi|yo|and|guys|go to) )*"
+    r"(?:pause|time ?out|hush|shush|quiet|mute|enough|"
+    r"stop(?: reacting| posting)?|silence|sleep)"
+    r"(?: (?:now|it|please|already|down|yourself|guys))*"
 )
 _MENTION_TOKEN = re.compile(r"\[@mention[^\]]*\]")
 

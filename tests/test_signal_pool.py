@@ -415,6 +415,23 @@ async def test_uuid_only_quote_resolves_to_quoted_bot_on_every_handler():
 
 
 @pytest.mark.asyncio
+async def test_uuid_only_quote_names_the_bot_by_its_number():
+    """The prompt compares numbers to tell the bot that the quote is its own."""
+    pool = _make_pool(_phoned_bots())
+    dispatch_mock, _, artaud_h = _wire_dispatch_test(pool, _phoned_bots())
+    artaud_h._bot_uuid = "uuid-artaud"
+    await artaud_h.handle_webhook({"envelope": {
+        "source": "+15551112222", "timestamp": 1234567890,
+        "dataMessage": {
+            "message": "why?", "timestamp": 1234567890,
+            "quote": {"authorUuid": "uuid-artaud", "id": 1, "text": "sell"},
+        },
+    }})
+    kwargs = dispatch_mock.call_args.kwargs
+    assert kwargs["quote_author"] == kwargs["addressed_bot"].signal_phone
+
+
+@pytest.mark.asyncio
 async def test_resolve_addressed_bot_set_both_mentioned():
     bots = _phoned_bots()
     pool = _make_pool(bots)
