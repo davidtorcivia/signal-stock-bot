@@ -50,6 +50,7 @@ from typing import Optional
 
 import aiohttp
 
+from .emby import title_score
 from .media_releases import (
     choose, clean_want, describe, describe_want, file_meets, import_objections, norm,
     quality_of,
@@ -114,7 +115,7 @@ If someone reports a missing or broken file or wants another version without say
 "Is X there? If not, add it" is only a request, with "search": null.
 
 `search` is only for questions about what's on the server or what to watch; asking whether something is there is a question, not a request. It is an object with any of these, omitting what doesn't apply:
-{"title": "<check if this is there; its full official title: 'Dune: Part Two', not 'Dune 2'>", "like": "<similar to this title>", "person": "<actor or director>", "genres": ["Comedy"], "themes": ["heist", "robbery", "con artist"], "type": "movie" | "tv", "year_from": 1980, "year_to": 1989, "min_rating": 7, "max_minutes": 100, "sort": "best" | "newest" | "random"}
+{"title": "<check if this is there; its full official title: 'Dune: Part Two', not 'Dune 2'; a list if they ask about several>", "like": "<similar to this title>", "person": "<actor or director>", "genres": ["Comedy"], "themes": ["heist", "robbery", "con artist"], "type": "movie" | "tv", "year_from": 1980, "year_to": 1989, "min_rating": 7, "max_minutes": 100, "sort": "best" | "newest" | "random"}
 `themes` are words to look for in plot summaries; include synonyms. Turn a mood into genres. With "like", also give the genres and themes that describe that title. "Anything new" is {"sort": "newest"}; "what's on there?" is {}.
 
 The message may come with what it replies to and earlier messages. Use those only to work out what "this" or "it" means. Never return requests that only appear in earlier messages.
@@ -200,6 +201,11 @@ def _numbers(value) -> Optional[list[int]]:
     if not isinstance(value, list):
         return None
     return sorted({int(v) for v in value if str(v).strip().isdigit() and int(v) > 0})
+
+
+def _air_note(episodes: list[dict], now: float) -> str:
+    dates = [t for e in episodes if (t := _ts(e.get("airDateUtc"))) and t > now]
+    return f"it doesn't air until {_day(min(dates))}" if dates else "it has no air date yet"
 
 
 def _stuck(q: dict) -> bool:
@@ -638,10 +644,25 @@ class MediaRequests:
                     "action": action,
                     "want": clean_want(r),
                 })
-            search = parsed.get("search")
             return {"requests": out[:MAX_TITLES_PER_MESSAGE],
-                    "search": search if isinstance(search, dict) else None}
+                    "search": self._clean_search(parsed.get("search"))}
         return nothing
+
+    @staticmethod
+    def _clean_search(search) -> Optional[dict]:
+        """One search, whose `titles` lists every title asked about."""
+        found = [x for x in (search if isinstance(search, list) else [search]) if isinstance(x, dict)]
+        if not found:
+            return None
+        titles = []
+        for x in found:
+            title = x.get("title")
+            titles += [t.strip() for t in (title if isinstance(title, list) else [title])
+                       if isinstance(t, str) and t.strip()]
+        out = {k: v for k, v in found[0].items() if k != "title"}
+        if titles:
+            out["titles"] = list(dict.fromkeys(titles))[:MAX_TITLES_PER_MESSAGE]
+        return out
 
     async def _pick(self, req: dict, text: str, results: list[dict]) -> Optional[dict]:
         """Choose the lookup result that matches the request. A single exact
@@ -911,21 +932,31 @@ class MediaRequests:
         if reported:
             pool = [e for e in pool if (_ts(file(e).get("dateAdded")) or 0) <= reported]
         if swapping and pool:
-            targets = []
-            if episodes:
-                for e in pool:
+            def singles(wanted: list[dict]) -> list[tuple]:
+                found = []
+                for e in wanted:
                     # A two-part file is replaced as one, or the other part is lost.
                     group = [x for x in eps if x["id"] == e["id"] or (
                         x.get("episodeFileId") and x.get("episodeFileId") == e.get("episodeFileId"))]
                     numbers = sorted(x["episodeNumber"] for x in group)
-                    target = (_label(title, seasons, numbers), group, False)
-                    if target not in targets:
-                        targets.append(target)
-            else:
-                for n in seasons:
-                    group = [e for e in chosen if e["seasonNumber"] == n and aired(e)]
-                    if any(e in pool for e in group):
-                        targets.append((_label(title, [n], None), group, True))
+                    target = (_label(title, [e["seasonNumber"]], numbers), group, False)
+                    if target not in found:
+                        found.append(target)
+                return found
+
+            targets = singles(pool) if episodes else []
+            for n in seasons if not episodes else []:
+                group = [e for e in chosen if e["seasonNumber"] == n and aired(e)]
+                lacking = [e for e in group if e in pool]
+                if want and action != "broken" and len(lacking) < len(group):
+                    # Part of the season is in that version already. Leave it
+                    # be, even if the rest has to come as a pack.
+                    if len(targets) + len(lacking) <= MAX_SWAP_TARGETS:
+                        targets += singles(lacking)
+                        continue
+                    group = lacking
+                if lacking:
+                    targets.append((_label(title, [n], None), group, True))
             result = await self._swap_all(arr, series, name, targets, item, want,
                                           action == "broken", now, files)
             covered = {i for it in result["items"] for i in it["swap"]["eps"]}
@@ -939,6 +970,21 @@ class MediaRequests:
                 result["items"].append({**item, "episodes": rest})
                 result["status"] = "waiting"
                 result["say"] += " Searching for what's missing at the usual quality."
+            # What hasn't aired is wanted too, once it does.
+            later = [e for e in chosen if not aired(e) and not e.get("hasFile")]
+            unaired = [n for n in seasons if not any(e["seasonNumber"] == n and aired(e) for e in eps)]
+            if action != "broken" and (later if episodes else unaired):
+                if episodes:
+                    ids = [e["id"] for e in later]
+                    await arr.monitor_episodes(series, ids)
+                    result["items"].append({**item, "episodes": ids})
+                    note = _air_note(later, now)
+                else:
+                    await arr.monitor_and_search(series, seasons)
+                    result["items"].append({**item, "seasons": unaired, "title": _label(title, unaired, None)})
+                    note = tv_progress(eps, unaired, now)[2]
+                result["status"] = "waiting"
+                result["say"] += f" As for the rest, {note}."
             return result
 
         if not episodes:
@@ -959,8 +1005,7 @@ class MediaRequests:
             if due:
                 await arr.search_episodes([e["id"] for e in due])
             else:
-                dates = [t for e in chosen if (t := _ts(e.get("airDateUtc"))) and t > now]
-                note = f"it doesn't air until {_day(min(dates))}" if dates else "it has no air date yet"
+                note = _air_note(chosen, now)
             return {"status": "waiting", "name": name, "note": note, "items": [item]}
         elif action == "missing":
             return await self._recheck(arr, series, have, name, item, now)
@@ -1050,7 +1095,12 @@ class MediaRequests:
                   and (it["kind"], it["id"], tuple(it["swap"]["eps"])) == key]
         if key in self._swaps and now - self._swaps[key]["at"] < RECENT_GRAB_SECONDS:
             others.append(self._swaps[key])
+        # An admin has been told these won't import, so they aren't coming.
+        dead = {it["swap"]["download_id"] for entry in self.pending for it in entry["items"]
+                if it.get("swap") and it["swap"].get("told")}
         for other in others:
+            if other["download_id"] in dead:
+                continue
             if (sorted(other["old"]) == sorted(state["old"]) and (not want or want == other["want"])
                     and not (retry and other["download_id"] == retry["download_id"])):
                 return {**copy.deepcopy(other), "joined": True}
@@ -1183,7 +1233,7 @@ class MediaRequests:
             return True
         if now - swap["at"] > SWAP_EXPIRE_SECONDS:
             return await self._give_up(handler, arr, entry, it, "it never finished downloading",
-                                       record, eps, history)
+                                       record, eps, history, fetched)
 
         rows = [q for q in await once("queue", arr.queue, it["id"])
                 if q.get("downloadId") == swap["download_id"]] if swap["download_id"] else []
@@ -1195,7 +1245,8 @@ class MediaRequests:
             for h in history)
         if failed:
             again = None
-            if swap["tries"] + 1 < MAX_GRAB_TRIES:
+            nofit = ("nofit", it["kind"], it["id"], swap["download_id"], json.dumps(swap["want"]), swap["broken"])
+            if swap["tries"] + 1 < MAX_GRAB_TRIES and nofit not in fetched:
                 try:
                     async with self._title_lock(it["kind"], it["id"]):
                         again = await self._start_swap(
@@ -1208,13 +1259,14 @@ class MediaRequests:
                     if swap["stalled"] < MAX_GRAB_TRIES:
                         return False
             if again is None:
+                fetched[nofit] = True  # don't search again for the next person
                 return await self._give_up(handler, arr, entry, it, "the download failed and nothing else fits",
-                                           record, eps, history)
+                                           record, eps, history, fetched)
             it["swap"] = {**again, "old": swap["old"], "tries": max(again["tries"], swap["tries"] + 1)}
             return False
         if now - swap["seen"] > SWAP_LOST_SECONDS:
             return await self._give_up(handler, arr, entry, it, "the download disappeared",
-                                       record, eps, history)
+                                       record, eps, history, fetched)
         if any(map(_stuck, rows)):
             await self._unblock(handler, arr, entry, it, fetched, now)
         return False
@@ -1272,7 +1324,8 @@ class MediaRequests:
                                             "import it on its own. An admin needs to take a look.")
 
     async def _give_up(self, handler, arr: Arr, entry: dict, it: dict, why: str,
-                       record: Optional[dict], eps: list[dict], history: list[dict]) -> bool:
+                       record: Optional[dict], eps: list[dict], history: list[dict],
+                       fetched: dict) -> bool:
         """Stop tracking a swap and say so. True if part of it landed."""
         swap, title = it["swap"], it["title"]
         got = _imported(history, swap["download_id"]) & {e["id"] for e in eps}
@@ -1305,8 +1358,16 @@ class MediaRequests:
             if not got:
                 it["gone"] = it["failed"] = True
                 lines.append("The current one is still there.")
-        await self._say(handler, entry, " ".join(lines))
+        await self._say_once(handler, entry, " ".join(lines), fetched)
         return bool(got) and not nothing
+
+    async def _say_once(self, handler, entry: dict, text: str, fetched: dict) -> None:
+        """People who reported the same file share a download, and one
+        message per poll about how it ended."""
+        key = ("said", entry["group_id"], text)
+        if key not in fetched:
+            fetched[key] = True
+            await self._say(handler, entry, text)
 
     # ── "it's on the server but I can't see it" ─────────────────────────
 
@@ -1349,7 +1410,8 @@ class MediaRequests:
             logger.warning(f"Emby check for {record.get('title')} failed: {type(e).__name__}: {e}")
             return None
 
-    async def _recheck_progress(self, handler, entry: dict, it: dict, now: float) -> bool:
+    async def _recheck_progress(self, handler, entry: dict, it: dict, fetched: dict,
+                                now: float) -> bool:
         arr, check = self.arr(it["kind"]), it["recheck"]
         if arr is None or now - check["at"] < RESCAN_SETTLE_SECONDS:
             return False
@@ -1380,8 +1442,10 @@ class MediaRequests:
             text = f"{it['title']} is downloaded, but " + (
                 "I couldn't reach Emby to check that it shows up." if shown is None
                 else "Emby still doesn't show it after a rescan.")
-            await self._tell_admin(handler, f"⚠️ {text}")
-            await self._say(handler, entry, f"{text} An admin needs to take a look.")
+            if ("admin", text) not in fetched:
+                fetched[("admin", text)] = True
+                await self._tell_admin(handler, f"⚠️ {text}")
+            await self._say_once(handler, entry, f"{text} An admin needs to take a look.", fetched)
         return False
 
     @staticmethod
@@ -1465,30 +1529,45 @@ class MediaRequests:
         search = asked["search"]
         if search is None or not self._library_ready():
             return
+        if reqs and search.get("titles"):
+            # "Is X there? If not, add it" has been answered by the request.
+            search["titles"] = [t for t in search["titles"] if not any(
+                not r["title"] or title_score(t, r) >= 85 or title_score(r["title"], {"title": t}) >= 85
+                for r in reqs)]
+            if not search["titles"]:
+                return
         if search or intent == "question":  # {} is "what's on there?"
-            if not (reqs and search.get("title")):  # just requested: already answered
-                await self._suggest(handler, sender, group_id, text, context, search)
+            await self._suggest(handler, sender, group_id, text, context, search)
+
+    @staticmethod
+    def _found_line(found: dict, title: Optional[str]) -> str:
+        """A search result in words, for when the LLM isn't there to."""
+        items = found["items"]
+        if items:
+            start = "Closest on the server" if found.get("exact") is False else "On the server"
+            if found.get("exact") is False and title:
+                start = f"Closest to {title} on the server"
+            return f"{start}: " + ", ".join(
+                (f"{i['title']} ({i['year']})" if i.get("year") else i["title"])
+                + (f", season {', '.join(i['episodes_by_season'])}" if i.get("episodes_by_season") else "")
+                for i in items[:5])
+        if title:
+            return f"{title} isn't on the server. Ask for it and I'll add it."
+        return "Nothing on the server fits that."
 
     async def _suggest(self, handler, sender: str, group_id: str, text: str,
                        context: dict, search: dict) -> None:
         """Answer "what should I watch?" / "is Heat on there?" from Emby."""
         target = {"author": sender, "group_id": group_id}
+        titles = search.get("titles") or [None]
         try:
-            found = await self.library.search(search, limit=30)
+            results = [await self.library.search({**search, "title": t}, limit=30 // len(titles))
+                       for t in titles]
         except (aiohttp.ClientError, asyncio.TimeoutError) as e:
             logger.warning(f"Emby search failed: {type(e).__name__}: {e}")
             await self._say(handler, target, "Emby isn't answering right now, so I can't check.")
             return
-        items = found["items"]
-        if items:
-            plain = ("Closest on the server: " if found.get("exact") is False else "On the server: ") + ", ".join(
-                (f"{i['title']} ({i['year']})" if i.get("year") else i["title"])
-                + (f", season {', '.join(i['episodes_by_season'])}" if i.get("episodes_by_season") else "")
-                for i in items[:5])
-        elif search.get("title"):
-            plain = f"{search['title']} isn't on the server. Ask for it and I'll add it."
-        else:
-            plain = "Nothing on the server fits that."
+        items = [i for r in results for i in r["items"]]
         reply = ""
         try:
             if self.llm.status().get("ready"):
@@ -1496,7 +1575,9 @@ class MediaRequests:
                     messages=[
                         {"role": "system", "content": SUGGEST_PROMPT},
                         {"role": "user", "content": json.dumps(
-                            {**context, "message": text, "result": found}, ensure_ascii=False)},
+                            {**context, "message": text, "result": results[0] if len(results) == 1 else [
+                                {"asked_about": t, **r} for t, r in zip(titles, results)]},
+                            ensure_ascii=False)},
                     ],
                     overrides={"max_tokens": 8000, "temperature": 0.7},
                     suppress_response_style=True,
@@ -1507,10 +1588,12 @@ class MediaRequests:
             logger.warning(f"Media suggestion reply failed: {e}")
         if reply.upper().startswith("NONE:"):
             reply = reply[5:].strip()
-        elif items and not any(i["title"].lower() in reply.lower() for i in items):
+        elif items and not any(i["title"].lower() in reply.lower() for i in items) and not re.search(
+                rf"\b{results[0]['matching']}\b", reply.replace(",", "")):  # "there are 412 movies"
             # Naming nothing from the results, it didn't come from them.
             reply = ""
-        await self._say(handler, target, reply or plain)
+        await self._say(handler, target, reply or "\n".join(
+            self._found_line(r, t) for t, r in zip(titles, results)))
 
     @staticmethod
     async def _react(handler, entry: dict, emoji: str, remove: bool = False) -> bool:
@@ -1625,12 +1708,17 @@ class MediaRequests:
             return False, 0  # just added; episodes not filled in yet
         if it.get("episodes"):  # asked for single episodes, not the season
             data = [e for e in data if e["id"] in it["episodes"]]
-        seasons = sorted({e["seasonNumber"] for e in data}) if it.get("episodes") else it.get("seasons")
-        done, next_check, _, _ = tv_progress(data, seasons, now)
+            left = [e for e in data if not e.get("hasFile")]
+            dates = [_ts(e.get("airDateUtc")) for e in left]
+            if any(t and t <= now for t in dates):
+                return False, 0
+            return bool(data) and not left, min(filter(None, dates), default=now + UNDATED_RECHECK_SECONDS)
+        done, next_check, _, _ = tv_progress(data, it.get("seasons"), now)
         return done, next_check or 0
 
     async def check_pending(self) -> None:
         now, fetched, changed = time.time(), {}, False
+        reached = outage = False
         for entry in list(self.pending):
             handler = self.signal_pool.for_phone(entry["phone"]) or self.signal_pool.default()
             if any(e is entry for e in self._busy):
@@ -1638,8 +1726,8 @@ class MediaRequests:
             if entry.get("retry"):
                 results = await self._resolve_all(entry["retry"], entry.get("text", ""), now)
                 errors = [r for r in results if r["status"] == "error"]
-                if not errors:
-                    self._alerted = False
+                outage |= bool(errors)
+                reached |= not errors
                 if len(errors) < len(results):
                     # Whatever went through is kept: resolving a swap again
                     # would replace the file again.
@@ -1653,16 +1741,18 @@ class MediaRequests:
                     if it.get("swap"):
                         it["done"] = await self._swap_progress(handler, entry, it, fetched, now)
                     elif it.get("recheck"):
-                        it["done"] = await self._recheck_progress(handler, entry, it, now)
+                        it["done"] = await self._recheck_progress(handler, entry, it, fetched, now)
                     else:
                         it["done"], it["next_check"] = await self._progress(it, fetched, now)
-                    self._alerted = False
+                    settling = it.get("recheck") and now - it["recheck"]["at"] < RESCAN_SETTLE_SECONDS
+                    reached |= not settling  # that one asked nobody
                 except Exception as e:
                     if isinstance(e, aiohttp.ClientResponseError) and e.status == 404:
                         it["gone"] = True  # deleted from Radarr/Sonarr: stop tracking
                     else:
                         logger.warning(f"Media request check failed: {e}")
                         if _outage(e):
+                            outage = True
                             await self._alert(handler, {"kind": it["kind"],
                                                         "error": f"{type(e).__name__}: {e}"[:200]})
                         continue
@@ -1678,6 +1768,8 @@ class MediaRequests:
             if sent:
                 self.pending = [e for e in self.pending if e is not entry]
                 changed = True
+        if reached and not outage:  # one service answering doesn't end the other's outage
+            self._alerted = False
         if changed:
             self._save()
 

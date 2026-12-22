@@ -113,6 +113,7 @@ def _when(iso: Optional[str]) -> float:
     return datetime.fromisoformat(m.group(0) + "+00:00").timestamp() if m else 0.0
 
 
+_ARTICLES = ("the", "a", "an")
 _NUMERALS = {w: str(n) for n, words in enumerate((
     "two ii", "three iii", "four iv", "five v", "six vi", "seven vii", "eight viii",
     "nine ix", "ten x"), start=2) for w in words.split()}
@@ -122,7 +123,7 @@ def _words(s: Optional[str]) -> list[str]:
     """Title words, with sequels spelled one way: "The Godfather Part II",
     "Godfather 2" and "Godfather: Part Two" are all [godfather, 2]."""
     words = re.findall(r"[^\W_]+", re.sub(r"['’]", "", _fold(s)))
-    if len(words) > 1 and words[0] in ("the", "a", "an"):
+    if len(words) > 1 and words[0] in _ARTICLES:
         words = words[1:]
     out: list[str] = []
     for i, w in enumerate(words):
@@ -135,9 +136,15 @@ def _words(s: Optional[str]) -> list[str]:
     return out
 
 
+def _led(s: Optional[str]) -> bool:
+    words = _fold(s).split()
+    return len(words) > 1 and words[0] in _ARTICLES
+
+
 def title_score(query: str, row: dict) -> int:
     """0-100. Exact beats leading words beats a typo; below 85 is no match.
-    Whole words only, so "Heat" doesn't find Heathers."""
+    Whole words only, so "Heat" doesn't find Heathers. 96 is exact but for
+    a leading article: "Batman" may or may not mean The Batman."""
     q, best = _words(query), 0
     if len(q) > 1 and q[-1] == str(row.get("year")):
         q = q[:-1]  # "Dune 2021"
@@ -147,14 +154,19 @@ def title_score(query: str, row: dict) -> int:
         if not q or not n:
             continue
         if "".join(n) == joined:
-            return 100
+            if _led(query) == _led(name):
+                return 100
+            best = max(best, 96)
+            continue
         # Joined, so "Spiderman" finds "Spider-Man: Homecoming".
         if any("".join(n[:k]) == joined for k in range(1, len(n))):
             best = max(best, 95)
         elif any(n[i:i + len(q)] == q for i in range(1, len(n))):
             best = max(best, 88)
-        elif len(joined) >= 5:
-            score = fuzz.ratio(joined, "".join(n))
+        else:
+            score = fuzz.ratio(joined, "".join(n)) if len(joined) >= 5 else 0
+            if len(n) < len(q) and (q[:len(n)] == n or (len(n) > 1 and q[-len(n):] == n)):
+                score = max(score, 86)  # "Dune: Part One" for Dune
             best = max(best, min(score, 94) if score >= 85 else 0)
     return best
 
@@ -340,7 +352,7 @@ class EmbyLibrary:
             scored = sorted(((title_score(title, r), r) for r in rows), key=lambda x: -x[0])
             rows = [r for score, r in scored if score >= 85]
             if not rows:
-                notes.append(f"'{title}' is not on the server.")
+                notes.append(f"Nothing on the server matched '{title}'.")
             elif scored[0][0] < 100:
                 notes.append(f"Nothing is called exactly '{title}'; these are the closest.")
             if rows:
@@ -357,8 +369,12 @@ class EmbyLibrary:
         if isinstance(like, str) and like.strip():
             everything = await self.catalog()  # the seed may be the other type
             seed = max(everything, key=lambda r: title_score(like, r), default=None)
-            if seed is not None and title_score(like, seed) >= 85:
+            score = title_score(like, seed) if seed is not None else 0
+            if score >= 87:  # not a mere part of the title asked about
                 rows, ordered = await self._similar(seed, rows), True
+                if score < 96:
+                    notes.append(f"Nothing is called exactly '{like}'; these are similar to "
+                                 f"'{seed['title']}' ({seed['year']}). If that isn't the one meant, say so.")
             else:
                 notes.append(f"'{like}' itself is not on the server, so similar titles can't be "
                              "looked up directly; use genres and themes instead.")

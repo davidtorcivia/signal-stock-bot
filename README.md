@@ -639,7 +639,7 @@ Reactions: 🔍 searching for another copy, ⏳ requested, ✅ on the server, �
 - Radarr and Sonarr won't import a file that isn't an upgrade, so the bot imports it by hand when that is the *only* objection and the file really is the resolution its release claimed. Anything else goes to the alert number, or the group if none is set.
 - "Add Heat in 1080p" leaves an existing 4K file alone; asking to replace it doesn't.
 - **Allow qualities outside the quality profile** lets "in 4K" work on a 1080p profile. Radarr/Sonarr may later replace a swapped file if their profile prefers something else.
-- Whole seasons are swapped as season packs. A particular version of a show can only be requested once the show is in Sonarr.
+- Whole seasons are swapped as season packs, or episode by episode when only a few aren't in that version yet. Episodes already in it are left alone. A particular version of a show can only be requested once the show is in Sonarr.
 - Anyone in a request group can swap files. **Swap files on request** turns it off (reports of missing files still work).
 
 ### Emby

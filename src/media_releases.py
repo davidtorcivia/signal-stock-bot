@@ -139,8 +139,15 @@ def choose(releases: list[dict], *, want: dict, current: dict, avoid: set[str],
     stands except where the request says otherwise. `avoid` holds norm()ed
     titles of releases already tried, so reporting a bad copy twice moves
     on instead of fetching the same one again. A quality outside the
-    profile is only allowed when the person named that resolution."""
+    profile is only allowed when the person named that resolution.
+
+    `prefer` words only rank a first copy, but a file that plays isn't
+    replaced by one that has none of them."""
     have = quality_of(current).get("resolution") or 0
+
+    def preferred(r: dict) -> int:
+        text = f"{_names(r)} {quality_of(r).get('name') or ''}"
+        return sum(_has(text, p) for p in want.get("prefer") or [])
 
     def ok(r: dict) -> bool:
         if not r.get("downloadAllowed") or norm(r.get("title")) in avoid:
@@ -161,9 +168,11 @@ def choose(releases: list[dict], *, want: dict, current: dict, avoid: set[str],
             return False
         if want.get("language") and not _speaks(r, want["language"]):
             return False
-        # "A better copy" with nothing named must not be a downgrade. A
-        # lower-quality file that plays does beat a corrupt one.
-        return bool(want) or broken or res >= have
+        if want.get("prefer") and current and not broken and not preferred(r):
+            return False
+        # "A better copy" or "in HDR" must not be a downgrade. A lower-quality
+        # file that plays does beat a corrupt one.
+        return broken or res >= have or any(want.get(k) for k in ("resolution", "edition", "language"))
 
     group = norm(current.get("releaseGroup"))
 
@@ -171,7 +180,7 @@ def choose(releases: list[dict], *, want: dict, current: dict, avoid: set[str],
         res = quality_of(r).get("resolution") or 0
         return (
             not want.get("resolution") and res < have,
-            -sum(_has(_names(r), p) for p in want.get("prefer") or []),
+            -preferred(r),
             # The same group's other upload is likely the same bad encode.
             broken and bool(group) and norm(r.get("releaseGroup")) == group,
         )

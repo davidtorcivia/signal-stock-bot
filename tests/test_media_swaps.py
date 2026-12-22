@@ -550,6 +550,65 @@ def test_language_outside_the_profile_is_allowed_only_when_asked_for():
     assert describe_want({"prefer": ["HDR"]}) == "an HDR copy" and describe_want({"prefer": ["UHD"]}) == "a UHD copy"
 
 
+async def test_no_release_with_the_preferred_format_keeps_the_file(world):
+    w = await world(reply=ask(action="version", prefer=["Dolby Vision"]))
+    w.arr.item["movieFile"]["quality"] = quality("Bluray-2160p")
+    w.arr.found = [release("Heat.720p", "WEBDL-720p", mappedMovieId=7),
+                   release("Heat.2160p", "Bluray-2160p", mappedMovieId=7)]
+    await w.mr.handle(w.h, "a", "heat in dolby vision", "g1", 1)
+    assert w.arr.grabs() == [] and "Couldn't find a Dolby Vision copy" in w.h.messages[0]
+    w.arr.found += [release("Heat.720p.DV", "WEBDL-720p", mappedMovieId=7),
+                    release("Heat.2160p.DV", "Bluray-2160p", mappedMovieId=7)]
+    await w.mr.handle(w.h, "a", "heat in dolby vision", "g1", 2)
+    assert w.arr.grabs() == ["Heat.2160p.DV"]
+
+
+async def test_season_request_leaves_matching_episodes_alone(world):
+    w = await world("tv", tv(action="add", seasons=[2], resolution=1080))
+    for n in range(1, 10):
+        w.arr.episode(2, n, file=20 + n)
+    w.arr.episode(2, 10)
+    w.arr.found = [tv_release("S02.Pack", list(range(1, 11)), pack=True),
+                   tv_release("S02E10", [10], rejections=())]
+    await w.mr.handle(w.h, "a", "add severance season 2 in 1080p", "g1", 1)
+    assert set(w.arr.grabs()) == {"S02E10"}
+    # Too many to go one by one: a pack, but only the lacking ones may be forced.
+    w = await world("tv", tv(action="version", seasons=[2], resolution=1080))
+    for n in range(1, 10):
+        w.arr.episode(2, n, file=20 + n, q="WEBDL-1080p" if n < 3 else "WEBDL-720p")
+    w.arr.found = [tv_release("S02.Pack", list(range(1, 10)), pack=True)]
+    await w.mr.handle(w.h, "a", "severance s2 in 1080p", "g1", 1)
+    assert w.mr.pending[-1]["items"][0]["swap"]["eps"] == [200 + n for n in range(3, 10)]
+
+
+async def test_undeliverable_copy_does_not_block_the_next_report(world):
+    w = await world(reply=ask(action="broken"))
+    w.arr.found = [release("One", mappedMovieId=7), release("Two", mappedMovieId=7)]
+    await w.mr.handle(w.h, "a", "heat is corrupted", "g1", 1)
+    w.arr.stall(candidate("Bluray-1080p", "No audio tracks detected"))
+    await w.mr.check_pending()
+    await w.mr.handle(w.h, "b", "heat is still corrupted", "g1", 2)
+    assert w.arr.grabs() == ["Two", "One"]
+
+
+async def test_unaired_part_of_a_version_request_is_kept(world):
+    w = await world("tv", tv(action="add", seasons=[2], episodes=[3, 4], resolution=1080))
+    w.arr.episode(2, 3, file=23, q="WEBDL-720p").episode(2, 4, days=4)
+    w.arr.found = [tv_release("S02E03", [3])]
+    await w.mr.handle(w.h, "a", "severance s2e3 and 4 in 1080p", "g1", 1)
+    assert "doesn't air until" in w.h.messages[0]
+    assert ("PUT", "episode/monitor", {"episodeIds": [204], "monitored": True}) in w.arr.calls
+    assert w.mr.pending[0]["items"][-1]["episodes"] == [204]
+    w = await world("tv", tv(action="add", seasons=[1, 2], resolution=2160))
+    w.arr.episode(1, 1, file=11).episode(2, 1, days=30)
+    r = tv_release("S01", [1], season=1, pack=True)
+    r["quality"] = quality("WEBDL-2160p")
+    w.arr.found = [r]
+    await w.mr.handle(w.h, "a", "severance s1-2 in 4k", "g1", 1)
+    assert "season 2 doesn't start airing until" in w.h.messages[0]
+    assert w.mr.pending[-1]["items"][-1]["seasons"] == [2]
+
+
 async def test_adding_in_1080p_leaves_a_4k_file_alone(world):
     w = await world(reply=ask(action="add", resolution=1080))
     w.arr.item["movieFile"]["quality"] = quality("Bluray-2160p")
@@ -577,6 +636,30 @@ async def test_started_swap_survives_another_titles_outage(world):
     assert w.arr.grabs() == ["One"] and w.mr.pending[0]["items"][0]["done"]
     assert w.h.reactions[-1] == ERROR  # Severance is still owed
     await w.mr.arr("tv").close()
+
+
+async def test_outage_is_announced_once_while_the_other_service_works(world):
+    w = await world(reply={"requests": [{"title": "Heat", "type": "movie"}, {"title": "Severance", "type": "tv"}]})
+    w.store.update(sonarr_url="http://127.0.0.1:9", sonarr_api_key="k", media_alert_recipient="+1678")
+    w.arr.item.update(hasFile=False, movieFileId=0)
+    await w.mr.handle(w.h, "a", "add heat and severance", "g1", 1)
+    for _ in range(3):
+        await w.mr.check_pending()
+    assert len(w.h.dms) == 1
+    await w.mr.arr("tv").close()
+
+
+async def test_shared_failure_is_said_once(world):
+    w = await world(reply=ask(action="broken"))
+    w.arr.found = [release("One", mappedMovieId=7)]
+    for n, who in enumerate("abc"):
+        await w.mr.handle(w.h, who, "heat is corrupted", "g1", n)
+    w.arr.fail()
+    searches = [c[:2] for c in w.arr.calls].count(("GET", "release"))
+    w.h.messages.clear()
+    await w.mr.check_pending()
+    assert len(w.h.messages) == 1 and w.h.reactions[-3:] == [NOT_FOUND] * 3 and w.mr.pending == []
+    assert [c[:2] for c in w.arr.calls].count(("GET", "release")) == searches + 1
 
 
 async def test_request_survives_a_restart_mid_search(world, tmp_path):
@@ -751,6 +834,14 @@ async def test_missing_episode_is_searched_and_tracked_alone(world):
     assert w.h.reactions[-1] == AVAILABLE
 
 
+async def test_named_episodes_wait_for_the_unaired_one(world):
+    w = await world("tv", tv(seasons=[2], episodes=[5, 6]))
+    w.arr.episode(2, 5, file=25).episode(2, 6, days=4)
+    await w.mr.handle(w.h, "a", "add severance s2e5 and s2e6", "g1", 1)
+    await w.mr.check_pending()
+    assert w.h.reactions == [WAITING] and w.mr.pending[0]["items"][0]["next_check"] > time.time() + 3 * DAY
+
+
 async def test_missing_episode_that_has_not_aired(world):
     w = await world("tv", tv(action="missing", seasons=[2], episodes=[9]))
     w.arr.episode(2, 9, days=9)
@@ -850,7 +941,7 @@ async def test_library_search(world):
     exact = await lib.search({"title": "heat"})
     assert names(exact) == ["Heat"] and exact["items"][0]["year"] == 1995  # Fields were asked for
     assert exact["exact"]
-    assert (await lib.search({"title": "Alien"}))["notes"] == ["'Alien' is not on the server."]
+    assert (await lib.search({"title": "Alien"}))["notes"] == ["Nothing on the server matched 'Alien'."]
     assert names(await lib.search({"title": "Paddingtn 2"})) == ["Paddington 2"]
     assert names(await lib.search({"genres": ["sci-fi"]})) == ["Severance"]
     assert names(await lib.search({"themes": ["heist"], "genres": ["Comedy"]}))[0] == "Heat"
@@ -885,6 +976,13 @@ async def test_catalog_is_cached_and_survives_an_outage(world):
     assert names(await w.library.search({"title": "Heat"})) == ["Heat"]
 
 
+async def test_like_says_when_it_used_another_title(world):
+    lib = (await world(emby=EmbyServer(CATALOG))).library
+    assert "similar to 'Paddington 2'" in (await lib.search({"like": "Paddington"}))["notes"][0]
+    # Heat isn't "Heat Wave": a part of the title is no seed.
+    assert "itself is not on the server" in (await lib.search({"like": "Heat Wave"}))["notes"][0]
+
+
 async def test_revoked_access_ends_at_once(world):
     w = await world(emby=EmbyServer(CATALOG))
     await w.library.search({})
@@ -912,6 +1010,9 @@ def test_title_score_reads_sequels_and_accents():
                  ("Spiderman", "Spider-Man: Homecoming"), ("千と千尋の神隠し", "千と千尋の神隠し")):
         assert hit(q, t) >= 85, (q, t)
     assert hit("Dune 2021", "Dune", 2021) == 100
+    for q, t in (("Dune: Part One", "Dune"), ("Star Wars: Episode V - The Empire Strikes Back",
+                 "The Empire Strikes Back"), ("The Batman", "Batman")):
+        assert 85 <= hit(q, t) < 100, (q, t)
     assert hit("Seven", "7") == 0 and hit("X", "10") == 0 and hit("Rocky", "Rocky II") < 100
     assert hit("Ran", "Rango") == 0 and hit("Two", "Two") == 100
 
@@ -958,9 +1059,26 @@ async def test_question_is_answered_and_never_adds(world):
     chat.says = "NONE: nothing Korean on there, sorry"
     await w.mr.handle(w.h, "a", "korean comedies?", "g1", 4)
     assert w.h.messages[-1] == "nothing Korean on there, sorry"
+    chat.says = "There are 3 of those."  # how many
+    await w.mr.handle(w.h, "a", "how many comedies?", "g1", 5)
+    assert w.h.messages[-1] == "There are 3 of those."
     chat.says = "Try Superbad!"  # not on the server
     await w.mr.handle(w.h, "a", "something funny?", "g1", 3)
     assert w.h.messages[-1].startswith("On the server: Paddington 2 (2017)")
+
+
+async def test_several_titles_in_one_question(world):
+    for shape in ({"title": ["Heat", "Alien"]}, [{"title": "Heat"}, {"title": "Alien"}]):
+        w = await world(reply={"requests": [], "search": shape}, intent="question", emby=EmbyServer(CATALOG))
+        await w.mr.handle(w.h, "a", "do we have heat and alien?", "g1", 1)
+        assert w.h.messages == ["On the server: Heat (1995)\nAlien isn't on the server. Ask for it and I'll add it."]
+
+
+async def test_question_about_another_title_than_the_request(world):
+    w = await world(reply={**ask(action="broken"), "search": {"title": "Severance"}}, emby=EmbyServer(CATALOG))
+    w.arr.found = [release("One", mappedMovieId=7)]
+    await w.mr.handle(w.h, "a", "heat is corrupted. is severance on there?", "g1", 1)
+    assert w.arr.grabs() == ["One"] and "Severance (2022)" in w.h.messages[-1]
 
 
 async def test_open_question_and_ask_and_add(world):
