@@ -28,7 +28,7 @@ from src.commands.ask_command import (
 )
 from src.commands.base import CommandContext
 from src.bots.models import Bot
-from src.llm.client import DEFAULT_SYSTEM_PROMPT
+from src.llm.client import DEFAULT_SYSTEM_PROMPT, LLMError
 from src.llm.history import ConversationHistory, format_history_timestamp
 from src.group_log import GroupMessageLog
 from src.commands.tools import BotCommandTools
@@ -1022,3 +1022,63 @@ async def test_status_after_a_trade_is_fresh_and_only_its_card_is_sent(
 
     assert "cash=9000" in llm.calls[-1][-1]["content"]
     assert result.attachments == ["card:9000"]
+
+
+_BUY = {"ticker": "AAPL", "dollars": 1000, "reason": "cheap"}
+
+
+@pytest.mark.asyncio
+async def test_llm_failure_after_a_trade_reports_the_trade_instead_of_an_error(
+    tmp_path,
+):
+    llm = _ScriptedLLM(_calls("portfolio_buy", **_BUY), LLMError("HTTP 502"))
+    history = ConversationHistory(db_path=str(tmp_path / "h.db"))
+    ask = AskCommand(llm, history, portfolio_executor=_FakeExecutor())
+
+    result = await ask.execute(_ask_ctx("buy $1000 of AAPL"))
+
+    assert result.success
+    assert "Bought 5.0000 AAPL" in result.text
+    stored = await history.load("group:group-1", bot_id=1)
+    assert "Bought 5.0000 AAPL" in stored[-1]["content"]
+
+
+@pytest.mark.asyncio
+async def test_llm_failure_after_only_reading_is_still_an_error(portfolio_cards):
+    llm = _ScriptedLLM(_calls("portfolio_status"), LLMError("HTTP 502"))
+    ask = AskCommand(llm, _NoopHistory(), portfolio_executor=_FakeExecutor())
+
+    assert not (await ask.execute(_ask_ctx("how are we doing"))).success
+
+
+@pytest.mark.asyncio
+async def test_empty_answer_still_reports_a_trade():
+    llm = _ScriptedLLM(_calls("portfolio_buy", **_BUY), _says(""))
+    ask = AskCommand(llm, _NoopHistory(), portfolio_executor=_FakeExecutor())
+
+    result = await ask.execute(_ask_ctx("buy $1000 of AAPL"))
+    assert result.success and "Bought 5.0000 AAPL" in result.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("answer", ["", "<function=recall>\n</function>"])
+async def test_empty_answer_still_sends_the_finished_card(portfolio_cards, answer):
+    llm = _ScriptedLLM(_calls("portfolio_status"), _says(answer))
+    ask = AskCommand(llm, _NoopHistory(), portfolio_executor=_FakeExecutor())
+
+    result = await ask.execute(_ask_ctx("show the portfolio"))
+    assert result.success and result.text
+    assert result.attachments == ["card:10000"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("extra", [
+    {"implicit_reason": "maybe"}, {"automation_source": "cron"},
+])
+async def test_spontaneous_and_scheduled_asks_can_stay_silent(
+    portfolio_cards, extra,
+):
+    llm = _ScriptedLLM(_calls("portfolio_status"), _says(""))
+    ask = AskCommand(llm, _NoopHistory(), portfolio_executor=_FakeExecutor())
+
+    assert not (await ask.execute(_ask_ctx("check in", **extra))).success

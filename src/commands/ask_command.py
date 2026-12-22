@@ -1292,6 +1292,10 @@ class AskCommand(BaseCommand):
             outcome.stop_reason, outcome.rounds, outcome.calls,
             outcome.parallel_batches,
         )
+        # An unprompted reply may choose silence; anyone who asked needs to
+        # hear what was done, or they will ask for it again.
+        if not outcome.content and not caller_ctx.implicit_reason:
+            return outcome.done_note
         return outcome.content
 
     _DEFAULT_RESEARCH_HANDOFF = (
@@ -3922,6 +3926,16 @@ class AskCommand(BaseCommand):
             logger.warning(f"LLM error for {ctx.sender[-4:]}: {e}")
             return CommandResult.error(str(e))
 
+        # A finished chart or card is worth sending even when the model wrote
+        # nothing. Silence is a valid choice for spontaneous and scheduled runs.
+        caption = (
+            "Here you go."
+            if attachments
+            and not ctx.implicit_reason
+            and not ctx.automation_source
+            else ""
+        )
+        answer = answer or caption
         if not answer:
             return CommandResult.error("LLM returned no answer.")
 
@@ -3932,7 +3946,7 @@ class AskCommand(BaseCommand):
         # as literal output — and it prevents leaks from round-tripping
         # through history. Same for pseudo-tool-call markup the model
         # wrote as text instead of a real tool_calls payload.
-        answer = _strip_tool_call_leak(_strip_meta_leak(answer))
+        answer = _strip_tool_call_leak(_strip_meta_leak(answer)) or caption
         # Re-check: if scaffolding was the ENTIRE output, the strip just
         # emptied the answer. Without this guard an empty assistant turn
         # would be persisted (breaking the user/assistant alternation on
