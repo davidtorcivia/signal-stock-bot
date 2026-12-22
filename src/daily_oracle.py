@@ -78,8 +78,9 @@ _MARKET_OPEN_PROMPT = (
     "(S&P 500 / Nasdaq / Dow), the most important scheduled event for "
     "today (earnings, Fed, CPI, etc., if any), and one specific thing "
     "to watch in the first hour. Keep it 2-4 sentences, conversational, "
-    "no preamble. Use bot__price for futures (^GSPC, ^IXIC, ^DJI) and "
-    "bot__news / web search for the day's events."
+    "no preamble. Use bot__price with ES=F, NQ=F and YM=F for futures, "
+    "not ^GSPC, ^IXIC or ^DJI: before the open those still show "
+    "yesterday's close. Use bot__news / web search for the day's events."
 )
 
 _MARKET_CLOSE_PROMPT = (

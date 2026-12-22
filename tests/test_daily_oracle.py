@@ -278,3 +278,19 @@ async def test_tick_follows_actual_close(monkeypatch, day, hour, minute, expecte
         oracle.last_fired_at = now.timestamp()
         await worker._tick()
         assert worker._fire_oracle.await_count == 1
+
+
+def test_pre_market_prompt_quotes_futures_not_the_cash_indices():
+    """Before the open ^GSPC and friends still show the previous session,
+    so the post would report yesterday's move as this morning's."""
+    from src.commands.stock_commands import validate_symbol
+
+    oracle = ContextOracle(
+        id=1, context_id=1, enabled=True, kind="market_open",
+        schedule_kind="clock", offset_minutes=0, clock_time="09:25",
+    )
+    use, avoid = DailyOracleWorker._llm_prompt_for(oracle).split("not ^GSPC")
+    for symbol in ("ES=F", "NQ=F", "YM=F"):
+        assert symbol in use
+        assert validate_symbol(symbol) == (True, symbol)
+    assert "yesterday" in avoid
