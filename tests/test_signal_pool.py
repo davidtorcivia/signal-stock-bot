@@ -591,3 +591,30 @@ def test_disabled_bot_on_a_shared_phone_does_not_silence_it():
     pool = _make_pool(bots)
     assert pool.default().served_bot_ids == {1}
     assert not pool.default()._all_served_disabled()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sighted, seen", [("artaud", 1), ("sigil", 1), (None, 0)])
+async def test_photo_reaches_a_group_pinned_to_a_non_default_bot(
+    monkeypatch, tmp_path, sighted, seen,
+):
+    """Sigil is the global default and the group is pinned to Artaud. An
+    unaddressed photo is read if Artaud, or any bot the reactor may pick
+    instead, can see."""
+    monkeypatch.setenv("SIGNAL_ATTACHMENTS_DIR", str(tmp_path))
+    (tmp_path / "img").write_bytes(b"\xff\xd8\xffphoto")
+    bots = _phoned_bots()
+    for b in bots:
+        b.vision_enabled = b.slug == sighted
+    pool = _make_pool(bots)
+    dispatch, _, artaud_h = _wire_dispatch_test(pool, bots)
+    artaud_h.dispatcher._resolve_bot = (
+        lambda group_id, policy=None, addressed_bot=None: addressed_bot or bots[1]
+    )
+    await artaud_h.handle_webhook({"envelope": {
+        "sourceUuid": "u", "timestamp": 1, "dataMessage": {
+            "message": "look at this", "timestamp": 1, "groupInfo": {"groupId": "g"},
+            "attachments": [{"id": "img", "contentType": "image/jpeg"}],
+        },
+    }})
+    assert len(dispatch.await_args.kwargs["inbound_images"]) == seen

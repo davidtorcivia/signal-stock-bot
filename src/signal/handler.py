@@ -1446,23 +1446,22 @@ class SignalHandler:
         # Pull inbound images when the bot answering this message has
         # vision_enabled. Bound to the resolved bot (not all bots) so
         # vision payload is paid for only when the receiving model can
-        # actually consume it. When no bot is resolved yet — falls back
-        # to the registry's default-for-kind via the dispatcher's
-        # _resolve_bot — we still pre-extract so the dispatcher can use
-        # them once it knows which bot will answer. Cheap: skipped
-        # entirely when the message has no attachments at all.
+        # actually consume it. An unaddressed group message can still go
+        # to any bot the reactor picks, so there one bot with vision is
+        # enough; ask_command checks the answering bot's own flag. Cheap:
+        # skipped entirely when the message has no attachments at all.
         inbound_images: list[dict] = []
-        vision_candidate = addressed_bot
+        vision_candidate = addressed_bot or effective_bot
         if (
-            vision_candidate is None
-            and self.dispatcher is not None
-            and self.dispatcher.bot_registry is not None
+            group_id
+            and addressed_bot is None
+            and effective_bot is not None
+            and not getattr(effective_bot, "vision_enabled", False)
         ):
-            kind = "group" if group_id else "dm"
-            try:
-                vision_candidate = self.dispatcher.bot_registry.default_for_kind_sync(kind)
-            except Exception as e:
-                logger.debug(f"vision: default bot lookup failed: {e}")
+            vision_candidate = next((
+                b for b in self.dispatcher.bot_registry.list_sync()
+                if b.enabled and b.vision_enabled
+            ), None)
         if (
             vision_candidate is not None
             and getattr(vision_candidate, "vision_enabled", False)
