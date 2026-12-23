@@ -139,6 +139,19 @@
         {% endfor %}
     </section>
 
+    <section class="section" id="provider">
+        <h2>Provider</h2>
+        <p class="muted">Send a bot's replies in this chat to another OpenAI-compatible API instead of Claude / the bot's model. Blank model = off. Falls back to the normal route on errors.</p>
+        {% for b in all_bots %}
+            {% set p = (values.bot_llm or {}).get(b.id, {}) %}
+            <h3>{{ b.display_name }}</h3>
+            {{ field("bot_llm_" ~ b.id ~ "_base_url", "Base URL", p.get("base_url", ""), placeholder="https://generativelanguage.googleapis.com/v1beta/openai") }}
+            {{ field("bot_llm_" ~ b.id ~ "_model", "Model", p.get("model", ""), placeholder="Empty = no override") }}
+            {{ field("bot_llm_" ~ b.id ~ "_api_key", "API key", "", type="password", placeholder=("Set — blank keeps it" if p.get("api_key") else "")) }}
+            {{ field("bot_llm_" ~ b.id ~ "_extra_body", "Extra body (JSON)", p.get("extra_body", ""), placeholder='{"reasoning_effort": "high"}') }}
+        {% endfor %}
+    </section>
+
     <section class="section" id="behavior">
         <h2>Behavior</h2>
         <div class="toggles">

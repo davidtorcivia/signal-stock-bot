@@ -504,7 +504,7 @@ Configure once at `/admin/llm`. All values apply live — no restart.
 | Temperature, Max tokens, Timeout | Max tokens is the conversational budget used for ordinary chat |
 | Extended-response max tokens | Larger ceiling selected for requested summaries, explanations, comparisons, detailed answers, research handoffs, and synthesis after tools return |
 | Conversation turns kept per user | Rolling window depth for `!ask` history |
-| Retention days | Auto-purge for both conversation history and group message logs |
+| Retention days | Auto-purge for both conversation history and group message logs. The feedback archive (`archive_messages` / `archive_feedback`, see `src/feedback_archive.py`) is never pruned; only a context Purge clears a chat from it |
 | Max tool-call rounds | Hard ceiling on chained tool calls per `!ask` (default 25). On cap-hit, the bot returns an honest "task incomplete" error with the tool sequence — never fabricates a summary from partial work |
 | Group chat context messages | When `!ask` runs in a group, add up to this many ambient messages newer than the question the bot last answered. `0` disables both context injection and group-message recording |
 | Augment these commands | Comma-separated list (e.g. `ta, tldr, earnings, news, economy, rating`). When a listed command succeeds, the LLM appends a brief plain-language interpretation. Respects per-context policy |

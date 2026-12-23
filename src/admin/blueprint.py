@@ -1810,6 +1810,7 @@ def _register_context_routes(
             "mcp_servers": [],
             "system_prompt": "",
             "bot_prompts": {},
+            "bot_llm": {},
             "llm_intent": False,
             "reactor_enabled": True,
             "reactor_prompt": "",
@@ -1883,6 +1884,7 @@ def _register_context_routes(
             "mcp_servers": policy.mcp_servers,
             "system_prompt": policy.system_prompt or "",
             "bot_prompts": policy.bot_prompts,
+            "bot_llm": policy.bot_llm,
             "llm_intent": policy.llm_intent,
             "reactor_enabled": policy.reactor_enabled,
             "reactor_prompt": policy.reactor_prompt or "",
@@ -2063,7 +2065,9 @@ def _register_context_routes(
           - bot-authored group_messages rows (sender = __bot__)
           - in-process reactor recent-decisions deque
         Preserves: inbound user group_messages, context_memories,
-        per-context settings, transcripts.
+        per-context settings, transcripts, and the feedback archive
+        (archive_messages / archive_feedback are training data and are
+        never deleted by a purge; David 2026-11-07).
         Sets: contexts.purge_floor_at = now (read-side filter that holds
         forever even if a pre-floor row somehow survives).
         """
@@ -2842,6 +2846,52 @@ def _form_bot_prompts(form) -> dict[int, str]:
     return out
 
 
+_CONTEXT_LLM_FIELDS = ("base_url", "model", "api_key", "extra_body")
+
+
+def _form_bot_llm_raw(form) -> dict[int, dict]:
+    """{bot_id: {field: value}} from the `bot_llm_<id>_<field>` inputs."""
+    out: dict[int, dict] = {}
+    for name, value in form.items():
+        if not name.startswith("bot_llm_"):
+            continue
+        bot, _, fld = name.removeprefix("bot_llm_").partition("_")
+        if fld not in _CONTEXT_LLM_FIELDS:
+            raise ValueError(f"bad field {name!r}")
+        try:
+            out.setdefault(int(bot), {})[fld] = value.strip()
+        except ValueError:
+            raise ValueError(f"bad field {name!r}") from None
+    return out
+
+
+def _form_bot_llm(form, base: Optional[ContextPolicy]) -> dict[int, dict]:
+    """Validated bot_llm. Blank model = no override (drops the stored key).
+    A blank API key keeps the stored one, since the page never echoes it."""
+    stored = base.bot_llm if base else {}
+    out = {k: v for k, v in stored.items() if f"bot_llm_{k}_model" not in form}
+    for bot_id, f in _form_bot_llm_raw(form).items():
+        if not f.get("model"):
+            continue
+        entry = {
+            "base_url": f.get("base_url", ""),
+            "model": f["model"],
+            "api_key": f.get("api_key") or stored.get(bot_id, {}).get("api_key", ""),
+            "extra_body": f.get("extra_body", ""),
+        }
+        if not entry["base_url"] or not entry["api_key"]:
+            raise ValueError(f"Bot {bot_id} provider needs a base URL and API key")
+        if entry["extra_body"]:
+            try:
+                ok = isinstance(json.loads(entry["extra_body"]), dict)
+            except json.JSONDecodeError:
+                ok = False
+            if not ok:
+                raise ValueError(f"Bot {bot_id} provider extra body must be a JSON object")
+        out[bot_id] = entry
+    return out
+
+
 def _form_to_values(form) -> dict:
     return {
         "kind": form.get("kind", "group"),
@@ -2853,6 +2903,7 @@ def _form_to_values(form) -> dict:
         "mcp_servers": form.getlist("mcp_servers"),
         "system_prompt": form.get("system_prompt", ""),
         "bot_prompts": _form_bot_prompts(form),
+        "bot_llm": _form_bot_llm_raw(form),
         "llm_intent": form.get("llm_intent", "") == "on",
         "reactor_enabled": form.get("reactor_enabled", "") == "on",
         "reactor_prompt": form.get("reactor_prompt", ""),
@@ -2947,6 +2998,7 @@ def _form_to_policy(form, existing_id: Optional[int], base: Optional[ContextPoli
                if f"bot_prompt_{k}" not in form},
             **_form_bot_prompts(form),
         },
+        bot_llm=_form_bot_llm(form, base),
         llm_intent=llm_intent,
         reactor_enabled=reactor_enabled,
         reactor_prompt=reactor_prompt,

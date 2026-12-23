@@ -400,17 +400,40 @@ class DeepThinkClient:
         bot_id: Optional[int] = None,
         cache_plan: Optional[PromptCachePlan] = None,
         cache_tools: Optional[list[dict]] = None,
+        use_context: bool = True,
     ) -> dict:
         """One chat-completion call. Records per-round metrics. Raises
         RuntimeError on failure — the outer loop catches and converts to
         the silent (deep_think unavailable: ...) stub."""
+        # This chat's provider override (contexts.bot_llm) serves deep-think
+        # too, ahead of Claude; on failure the normal route takes the round.
+        from .transcript import get_active
+        active = get_active()
+        ctx_llm = getattr(active, "llm", None)
+        if (use_context and ctx_llm and self.role == "deep_think"
+                and active.bot_id == self.bot_id):
+            try:
+                return await self._chat_call(
+                    messages, tools=tools, sender_tail=sender_tail,
+                    group_id=group_id, context_id=context_id, bot_id=bot_id,
+                    cache_plan=cache_plan, cache_tools=cache_tools,
+                    use_context=False,
+                    cfg={**cfg, "base_url": ctx_llm["base_url"].rstrip("/"),
+                         "api_key": ctx_llm["api_key"], "model": ctx_llm["model"],
+                         "extra_body": ctx_llm.get("extra_body", "")},
+                )
+            except RuntimeError as e:
+                logger.warning(
+                    f"Context provider {ctx_llm.get('model')} failed for "
+                    f"deep_think, falling back to the normal route: {e}"
+                )
         # Mirror reasoning -> reasoning_content on prior assistant turns,
         # exactly as LLMClient.chat_messages does. DeepSeek thinking
         # models reject (HTTP 400) a round-tripped assistant turn whose
         # reasoning_content is missing, so without this every tool loop
         # died on round 2+.
         messages = _ensure_reasoning_content(messages)
-        claude = await self._try_claude(
+        claude = None if not use_context else await self._try_claude(
             messages, tools or cache_tools, cfg, allow_tools=tools is not None,
         )
         if claude is not None:

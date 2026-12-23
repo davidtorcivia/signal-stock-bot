@@ -16,6 +16,7 @@ import aiohttp
 
 from ..admin.events import get_bus
 from ..commands.dispatcher import CommandDispatcher
+from ..feedback_archive import context_key_for
 from ..llm.transcript import set_active as set_active_transcript
 from .audio import (
     AUDIO_ALLOWED_MIMES,
@@ -231,6 +232,17 @@ class SignalConfig:
         self.api_url = self.api_url.rstrip("/")
 
 
+def sent_timestamp(body) -> Optional[int]:
+    """The message id from a /v2/send response. signal-cli-rest-api answers
+    with a list, one entry per sending account (`[{"timestamp": "..."}]`);
+    a bare object is accepted too. The timestamp may be a string."""
+    if isinstance(body, list):
+        body = body[0] if body else None
+    if not isinstance(body, dict) or body.get("timestamp") in (None, ""):
+        return None
+    return int(body["timestamp"])
+
+
 class SignalHandler:
     """
     Handles Signal message sending/receiving via signal-cli-rest-api.
@@ -352,6 +364,9 @@ class SignalHandler:
             styled: If True, the text is treated as markdown and converted to
                     Signal styled-text syntax (`*bold*`, `_italic_`, etc.) and
                     sent with text_mode=styled. LLM-produced messages set this.
+
+        Returns the sent message's Signal timestamp (its message id, which
+        reactions and quotes name it by), or None if the API didn't say.
         """
         session = await self._get_session()
 
@@ -424,6 +439,10 @@ class SignalHandler:
 
                 tail = recipient[-4:] if recipient and len(recipient) >= 4 else (group_id or "?")
                 logger.debug(f"Message sent successfully to {tail}")
+                try:
+                    return sent_timestamp(await resp.json(content_type=None))
+                except Exception:
+                    return None
 
         except aiohttp.ServerTimeoutError as e:
             # Never connected, so definitely not sent.
@@ -649,6 +668,118 @@ class SignalHandler:
             if bot.enabled and (bot.signal_phone or "") == phone:
                 return bot
         return None
+
+    def _is_pool_sender(self, sender: str, source_uuid: str) -> bool:
+        """True when an envelope came from one of this pool's own bot
+        accounts, by phone or by UUID."""
+        return bool(
+            sender == self.config.phone_number
+            or sender in self._known_phones
+            or (source_uuid and (
+                source_uuid == self._bot_uuid
+                or source_uuid in self._known_uuids
+            ))
+        )
+
+    def _bot_id_for_author(self, *idents: Optional[str]) -> Optional[int]:
+        """Id of the bot that authored a quoted or reacted-to message,
+        given the author as phone and/or UUID; None for a human."""
+        pool = getattr(self.dispatcher, "signal_pool", None)
+        for ident in idents:
+            if not ident:
+                continue
+            bot = self._lookup_bot_by_phone(ident)
+            if bot is None and pool is not None and hasattr(pool, "bot_for_uuid"):
+                bot = pool.bot_for_uuid(ident)
+            if bot is not None:
+                return bot.id
+            if (
+                ident in (self.config.phone_number, self._bot_uuid)
+                and len(self.served_bot_ids) == 1
+            ):
+                return next(iter(self.served_bot_ids))
+        return None
+
+    def _archive_reaction(self, envelope: dict, data_message: dict, sender: str) -> None:
+        """Hand a human's emoji reaction to the feedback archive.
+
+        A reaction envelope has no text, so this runs before the empty-text
+        drop. Every linked account gets a copy, over the websocket and the
+        webhook both; the archive's dedupe key collapses them. The bots'
+        own reactions are skipped.
+        """
+        archive = getattr(self.dispatcher, "archive", None)
+        if archive is None:
+            return
+        try:
+            reaction = data_message.get("reaction") or {}
+            source_uuid = (envelope.get("sourceUuid") or "").strip()
+            if self._is_pool_sender(sender, source_uuid) or self._is_pool_sender(
+                envelope.get("sourceNumber") or "", "",
+            ):
+                return
+            group_id = (data_message.get("groupInfo") or {}).get("groupId")
+            archive.capture_reaction(
+                context_key=context_key_for(group_id, sender),
+                group_id=group_id,
+                reactor=sender,
+                emoji=reaction.get("emoji") or "",
+                target_ts=reaction.get("targetSentTimestamp"),
+                target_bot_id=self._bot_id_for_author(
+                    reaction.get("targetAuthorNumber"),
+                    reaction.get("targetAuthorUuid"),
+                    reaction.get("targetAuthor"),
+                ),
+                is_remove=bool(reaction.get("isRemove")),
+                event_ts=data_message.get("timestamp") or envelope.get("timestamp"),
+            )
+        except Exception as e:
+            logger.warning(f"Archive: reaction capture failed: {e}")
+
+    def _archive_reply(self, response_handler, **fields) -> None:
+        """Hand a reply that was just sent to the feedback archive. Called
+        inside the send's try block, so it must never raise: a raise there
+        would trigger the fallback DM and send the reply twice."""
+        try:
+            archive = getattr(self.dispatcher, "archive", None)
+            if archive is None:
+                return
+            archive.capture_reply(
+                bot_phone=getattr(
+                    getattr(response_handler, "config", None),
+                    "phone_number", None,
+                ),
+                **fields,
+            )
+        except Exception as e:
+            logger.warning(f"Archive: reply capture failed: {e}")
+
+    def _archive_inbound(
+        self, *, sender, group_id, text, message_ts, quote, quote_timestamp,
+        addressed_bot_id,
+    ) -> None:
+        """Hand a dispatched human message to the feedback archive, which
+        keeps it only if it's part of an archived bot's exchange."""
+        archive = getattr(self.dispatcher, "archive", None)
+        if archive is None:
+            return
+        try:
+            archive.capture_human_message(
+                context_key=context_key_for(group_id, sender),
+                group_id=group_id,
+                sender=sender,
+                text=text,
+                signal_ts=message_ts,
+                addressed_bot_id=addressed_bot_id,
+                quote_ts=quote_timestamp,
+                quote_bot_id=self._bot_id_for_author(
+                    quote.get("authorNumber"),
+                    quote.get("authorUuid"),
+                    quote.get("author"),
+                ) if quote_timestamp else None,
+            )
+        except Exception as e:
+            logger.warning(f"Archive: message capture failed: {e}")
 
     @staticmethod
     def _mention_ids(mention: dict) -> tuple:
@@ -1262,6 +1393,8 @@ class SignalHandler:
         if not sender:
             logger.debug("Skipping message: no sender")
             return
+        if data_message.get("reaction") and not message_text:
+            self._archive_reaction(envelope, data_message, sender)
         if not message_text:
             if not (
                 has_audio_attachments(data_message)
@@ -1295,14 +1428,7 @@ class SignalHandler:
         #     `SignalHandlerPool.bootstrap_uuids()` and lazily on every
         #     `fetch_bot_uuid()` success.
         source_uuid = (envelope.get("sourceUuid") or "").strip()
-        is_bot_echo = (
-            sender == self.config.phone_number
-            or sender in self._known_phones
-            or (source_uuid and (
-                source_uuid == self._bot_uuid
-                or source_uuid in self._known_uuids
-            ))
-        )
+        is_bot_echo = self._is_pool_sender(sender, source_uuid)
         if is_bot_echo:
             tail = (sender or source_uuid or "????")[-4:]
             logger.debug(f"Skipping bot-side echo from ...{tail}")
@@ -1539,6 +1665,20 @@ class SignalHandler:
             f"{message_text[:50]}..."
         )
 
+        # Only the handler that claimed the envelope gets here, so the
+        # archive sees each human message once.
+        # Addressed means named (mention, alias, quote) in a group; a DM
+        # is addressed to the bot whose number received it.
+        self._archive_inbound(
+            sender=sender, group_id=group_id, text=message_text,
+            message_ts=message_ts, quote=quote,
+            quote_timestamp=quote_timestamp,
+            addressed_bot_id=getattr(
+                addressed_bot if group_id else (addressed_bot or effective_bot),
+                "id", None,
+            ),
+        )
+
         # Dispatch to command handler. Policy already resolved for
         # mention routing — pass it down so the dispatcher reuses it
         # rather than running the same SQLite query a second time.
@@ -1576,12 +1716,18 @@ class SignalHandler:
             try:
                 # If dm_only, send directly to user regardless of group context
                 target_group = None if result.dm_only else group_id
-                await response_handler.send_message(
+                sent_ts = await response_handler.send_message(
                     recipient=sender,
                     message=result.text,
                     group_id=target_group,
                     attachments=result.attachments,
                     styled=result.styled,
+                )
+                self._archive_reply(
+                    response_handler, result=result, bot=effective_bot,
+                    sender=sender, group_id=target_group, sent_ts=sent_ts,
+                    kind="reply", trigger_ts=message_ts,
+                    trigger_text=message_text,
                 )
             except Exception as e:
                 logger.error(f"Failed to send response: {e}")
@@ -1745,12 +1891,17 @@ class SignalHandler:
                 logger.debug(f"fan-out for_bot fallback to self: {e}")
         try:
             target_group = None if result.dm_only else group_id
-            await response_handler.send_message(
+            sent_ts = await response_handler.send_message(
                 recipient=sender,
                 message=result.text,
                 group_id=target_group,
                 attachments=result.attachments,
                 styled=result.styled,
+            )
+            self._archive_reply(
+                response_handler, result=result, bot=bot, sender=sender,
+                group_id=target_group, sent_ts=sent_ts, kind="fanout",
+                trigger_ts=message_timestamp, trigger_text=cleaned,
             )
         except Exception as e:
             logger.error(

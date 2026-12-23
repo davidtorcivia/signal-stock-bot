@@ -139,6 +139,11 @@ class CommandResult:
     in_history: bool = False  # True when !ask already recorded this reply
     # What to record of a reply that is only partly !ask's (a command chain)
     note_text: Optional[str] = None
+    # conversation_turns refs (`h<id>`) of the assistant turn this result
+    # carries and of the user turn it answers. Set by AskCommand; the
+    # feedback archive stores them so its rows join back to history.
+    turn_ref: Optional[str] = None
+    parent_turn_ref: Optional[str] = None
 
     def unrecorded_text(self) -> str:
         """The part of this reply the model hasn't got a record of."""

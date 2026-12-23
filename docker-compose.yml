@@ -23,6 +23,11 @@ services:
     environment:
       - MODE=json-rpc
       - LOG_LEVEL=info
+      # Someone who reinstalls Signal or changes phone gets a new key. The
+      # default (on-first-use) then silently stops delivering to them until
+      # the key is trusted by hand. The cost: an impostor who takes over a
+      # number is accepted too.
+      - JSON_RPC_TRUST_NEW_IDENTITIES=always
       # Lossless copy of every envelope. The websocket fan-out uses an
       # unbuffered channel and drops an envelope that lands while the
       # previous one is still being written (lost media requests); this

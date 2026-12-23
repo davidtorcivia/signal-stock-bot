@@ -331,6 +331,28 @@ class LLMClient:
         cfg = self._config()
         overrides = overrides or {}
 
+        # Per-chat provider (context's bot_llm, e.g. Gemini on GCP credits)
+        # takes this chat's `ask` rounds ahead of Claude. Pinned callers
+        # (reactor, JEV) keep their model. Any failure falls through to the
+        # normal route below.
+        active = get_active_transcript_context()
+        ctx_llm = getattr(active, "llm", None)
+        if (ctx_llm and ctx_llm.get("model") and purpose == "ask" and self.role == "writer"
+                and not overrides.get("model") and active.bot_id == self.bot_id):
+            try:
+                return await self.chat_messages(
+                    messages, tools, {**overrides, **ctx_llm},
+                    suppress_response_style, purpose, cache_plan, cache_tools,
+                )
+            except LLMError as e:
+                logger.warning(
+                    f"Context provider {ctx_llm.get('model')} failed, "
+                    f"falling back to the normal route: {e}"
+                )
+        if overrides.get("base_url"):
+            cfg = {**cfg, "base_url": overrides["base_url"].rstrip("/"),
+                   "api_key": overrides.get("api_key", "")}
+
         if not cfg["enabled"]:
             raise LLMDisabled("LLM is not enabled")
         # Allow overrides to fill in a missing model (the reactor may set its own)
@@ -399,7 +421,8 @@ class LLMClient:
         # augmentation + extraction), since they all benefit from a fast
         # upstream. Deep-think has its own client and is intentionally
         # excluded — that path is meant to be slow/smart.
-        if "provider" not in payload:
+        # OpenRouter routing only; a context provider (Google etc.) rejects it.
+        if "provider" not in payload and not overrides.get("base_url"):
             provider = build_provider_routing(
                 order=resolve_setting(
                     self.store, self.bot_id, self.role, "provider_order",

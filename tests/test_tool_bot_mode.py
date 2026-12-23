@@ -400,6 +400,16 @@ async def test_tool_bot_unavailable_stub_is_injected_not_gated():
     assert "research_handoff" in tail
 
 
+def test_gate_prompt_keeps_memory_and_meta_turns_on_notools():
+    # Memory-only turns and questions about the chat must still end in NOTOOLS, and the
+    # tool bot must not tell the writer that history it cannot see is missing.
+    p = DEFAULT_TOOL_BOT_PROMPT
+    assert "After memory calls, if the turn needs" in p and "still reply with exactly NOTOOLS" in p
+    assert "do NOT return NOTOOLS" not in p
+    assert "Questions about the conversation itself" in p
+    assert "Never write notes saying a message, turn or context is missing" in p
+
+
 # ──────────────────────────────────────────────────────────────────
 # think(): context budget and daily caps
 # ──────────────────────────────────────────────────────────────────

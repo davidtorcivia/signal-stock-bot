@@ -113,6 +113,8 @@ class ActiveContext:
     group_id: Optional[str] = None
     # A registered context, not a default:* catch-all. Gates Claude routing.
     named: bool = False
+    # This chat's provider override for the responding bot (bot_llm entry).
+    llm: Optional[dict] = None
     # One "current time" per inbound message: re-stamping each tool round
     # changes the user turn when the minute rolls and breaks the prompt cache.
     started_at: float = field(default_factory=time.time)

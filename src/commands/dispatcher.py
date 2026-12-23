@@ -171,6 +171,8 @@ class CommandDispatcher:
         # Late-bound by main.py: the list object the admin commands share.
         self.admin_numbers: list[str] = []
         self.media_requests: Any = None  # late-bound by main.py when configured
+        # FeedbackArchive, late-bound by main.py. None = no capture.
+        self.archive: Any = None
         # (group, timestamp) of messages it took, so a second bot addressed
         # in the same message doesn't answer too.
         self.media_taken: deque = deque(maxlen=50)
@@ -378,6 +380,7 @@ class CommandDispatcher:
                 sender_tail=(sender or "")[-4:],
                 group_id=group_id,
                 named=policy.kind != "default",
+                llm=(policy.bot_llm or {}).get(getattr(bot, "id", None)),
             ))
 
         # Movie/TV request chat: everything that isn't a command or meant
@@ -999,6 +1002,10 @@ class CommandDispatcher:
         fall back to `_resolve_bot` so legacy single-bot behavior is
         preserved.
 
+        `target_timestamp` is the Signal timestamp of the message being
+        answered, used as the reply's message_timestamp and by the
+        feedback archive.
+
         Errors are logged and swallowed; the reactor must never affect the
         rest of the bot.
         """
@@ -1034,6 +1041,7 @@ class CommandDispatcher:
                 sender_tail=(sender or "")[-4:],
                 group_id=group_id,
                 named=policy.kind != "default",
+                llm=(policy.bot_llm or {}).get(getattr(bot, "id", None)),
             ))
 
         from .base import CommandContext
@@ -1108,13 +1116,25 @@ class CommandDispatcher:
             logger.warning("Implicit ask: no signal handler available")
             return
         try:
-            await sender_handler.send_message(
+            sent_ts = await sender_handler.send_message(
                 recipient=sender,
                 message=result.text,
                 group_id=None if result.dm_only else group_id,
                 attachments=result.attachments,
                 styled=result.styled,
             )
+            if self.archive is not None:
+                self.archive.capture_reply(
+                    result=result, bot=ctx.bot, sender=sender,
+                    group_id=None if result.dm_only else group_id,
+                    sent_ts=sent_ts,
+                    bot_phone=getattr(
+                        getattr(sender_handler, "config", None),
+                        "phone_number", None,
+                    ),
+                    kind="implicit", trigger_ts=target_timestamp,
+                    trigger_text=message,
+                )
             logger.info(
                 f"Implicit ask: replied to ...{sender_tail} ({len(text)} chars)"
             )
